@@ -315,7 +315,11 @@ async fn callback(State(host): State<LoginHost>, Query(query): Query<CallbackQue
     }
     // The runtime readiness probe calls the bare endpoint without an AIS response.
     if query.state.is_none() && query.code.is_none() && query.error.is_none() {
-        return no_store_error(StatusCode::BAD_REQUEST, "invalid_callback", "Sign-in failed");
+        return no_store_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_callback",
+            "Sign-in failed",
+        );
     }
     // AIS refused the authorization request itself; the person never saw
     // a sign-in page. Only the error code is logged, never state or code.
@@ -1369,7 +1373,9 @@ mod tests {
         let location = redirected.headers()[header::LOCATION].to_str().unwrap();
         assert_eq!(
             location,
-            format!("https://auth.aiaiaiai.org/0x1/telegram/result?client_id=0x1&outcome=returning#state={state}")
+            format!(
+                "https://auth.aiaiaiai.org/0x1/telegram/result?client_id=0x1&outcome=returning#state={state}"
+            )
         );
         let public = public_router(host.clone());
         let read = |uri: String| {
