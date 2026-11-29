@@ -67,7 +67,10 @@ Forwarding the link does not help someone else: their Telegram signs their
 own account. Outside Telegram there is no `initData`, so only the AIS link
 can bind.
 
-The success page plays the sign-in stages, taps Telegram's haptic engine and
+After code exchange Core redirects the browser to the configured AIS issuer at
+`/0x1/telegram/result`. The verified flow carries its spent state in the
+URL fragment. The authorization code stays at the Core callback. AIS owns
+the result page, styles, and Avaia reactions. Its success page plays the sign-in stages, taps Telegram's haptic engine and
 closes the Mini App through the Mini App bridge, with one inline script and
 style admitted by their CSP hashes. The player is back in the chat, where the
 bot has already claimed the login. The stages say that an account and its
@@ -133,7 +136,8 @@ opened), `declined` (that session is gone: replaced or signed out) or
 unknown state is `login_not_found` (404). The page plays the sign-in stages
 on `signed_in`; on `awaiting_approval` it shows «Запит підтвердження» and the
 client that has to agree; on `declined` that stage shows 🚫. The page's CSP
-admits `connect-src 'self'` for this one route.
+allows progress reads from the origin of the registered Telegram callback.
+Core allows the configured AIS origin to read this endpoint without credentials.
 
 ## The bot's claim and the chat session
 
