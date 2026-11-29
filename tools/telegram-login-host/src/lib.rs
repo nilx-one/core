@@ -275,23 +275,22 @@ fn loggable_error_code(code: &str) -> &str {
     }
 }
 
-/// Hand presentation back to the configured AIS. The one-time code stays here.
-fn result_redirect(host: &LoginHost, verified: Option<(&str, bool)>) -> Response {
+/// Hand presentation back to the configured AIS. The one-time code stays
+/// here, and nothing on the redirect says how the sign-in went: AIS reads the
+/// stage from the progress endpoint. The state rides in the fragment only when
+/// progress can answer for it, that is once this callback has recorded an
+/// outcome for it; a refusal before that sends none and AIS shows a failure.
+fn result_redirect(host: &LoginHost, state: Option<&str>) -> Response {
     let config = host.client.config();
     let Ok(mut target) = url::Url::parse(config.issuer()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     target.set_path("/0x1/telegram/result");
-    let outcome = match verified {
-        Some((_, true)) => "returning",
-        Some((_, false)) => "first_sign_in",
-        None => "failed",
-    };
+    target.set_query(None);
     target
         .query_pairs_mut()
-        .append_pair("client_id", config.client_id())
-        .append_pair("outcome", outcome);
-    let fragment = verified.map_or_else(String::new, |(state, _)| {
+        .append_pair("client_id", config.client_id());
+    let fragment = state.map_or_else(String::new, |state| {
         url::form_urlencoded::Serializer::new(String::new())
             .append_pair("state", state)
             .finish()
@@ -338,7 +337,9 @@ async fn callback(State(host): State<LoginHost>, Query(query): Query<CallbackQue
         {
             tracing::error!(%error, "recording a refused Telegram login failed");
         }
-        return result_redirect(&host, None);
+        // The refusal is recorded for a well-formed state, so progress says `failed`.
+        let state = query.state.as_deref().filter(|state| state.len() == 32);
+        return result_redirect(&host, state);
     }
     let (Some(state), Some(code)) = (query.state, query.code) else {
         return refused(&host, "missing_state_or_code");
@@ -368,25 +369,15 @@ async fn callback(State(host): State<LoginHost>, Query(query): Query<CallbackQue
         )
         .await
     {
-        Ok(Some(awaiting)) => {
+        Ok(Some(_)) => {
             tracing::info!("Telegram login callback verified; awaiting the bot");
-            // Only the words depend on this; when unsure, never claim that
-            // an account was created.
-            let returning = host
-                .repository
-                .telegram_login_returns(&awaiting)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::error!(%error, "reading whether a Telegram login returns failed");
-                    true
-                });
-            result_redirect(&host, Some((&state, returning)))
+            result_redirect(&host, Some(&state))
         }
-        // Core logged the reason.
-        Ok(None) => result_redirect(&host, None),
+        // Core logged the reason and recorded the failure where it knew the login.
+        Ok(None) => result_redirect(&host, Some(&state)),
         Err(error) => {
             tracing::error!(%error, "Telegram login callback failed");
-            result_redirect(&host, None)
+            result_redirect(&host, Some(&state))
         }
     }
 }
@@ -406,7 +397,12 @@ struct ProgressView {
 }
 
 async fn progress(State(host): State<LoginHost>, Query(query): Query<ProgressQuery>) -> Response {
-    let issuer = HeaderValue::from_str(host.client.config().issuer()).ok();
+    // An origin, not the configured issuer string: a trailing slash or a path
+    // there would make every browser reject the response.
+    let issuer = url::Url::parse(host.client.config().issuer())
+        .ok()
+        .map(|issuer| issuer.origin().ascii_serialization())
+        .and_then(|origin| HeaderValue::from_str(&origin).ok());
     let mut response = read_progress(host, query).await;
     if let Some(issuer) = issuer {
         response
@@ -1369,13 +1365,11 @@ mod tests {
             .unwrap()
             .1
             .into_owned();
-        let redirected = result_redirect(&host, Some((&state, true)));
+        let redirected = result_redirect(&host, Some(&state));
         let location = redirected.headers()[header::LOCATION].to_str().unwrap();
         assert_eq!(
             location,
-            format!(
-                "https://auth.aiaiaiai.org/0x1/telegram/result?client_id=0x1&outcome=returning#state={state}"
-            )
+            format!("https://auth.aiaiaiai.org/0x1/telegram/result?client_id=0x1#state={state}")
         );
         let public = public_router(host.clone());
         let read = |uri: String| {
@@ -1436,15 +1430,24 @@ mod tests {
             .unwrap();
         assert_eq!(bare.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(bare).await, "invalid_callback");
-        for uri in [
-            format!("{CALLBACK_PATH}?code=c"),
-            format!("{CALLBACK_PATH}?state=short&code=c"),
-            // AIS refused the request before any sign-in page.
-            format!(
-                "{CALLBACK_PATH}?error=invalid_scope&state={}",
-                "s".repeat(32)
+        let recorded = "s".repeat(32);
+        for (uri, fragment) in [
+            (format!("{CALLBACK_PATH}?code=c"), String::new()),
+            (format!("{CALLBACK_PATH}?state=short&code=c"), String::new()),
+            // AIS refused the request before any sign-in page; the refusal is
+            // recorded for the state, so the result page may read it.
+            (
+                format!("{CALLBACK_PATH}?error=invalid_scope&state={recorded}"),
+                format!("state={recorded}"),
             ),
-            format!("{CALLBACK_PATH}?error=access_denied"),
+            (
+                format!("{CALLBACK_PATH}?error=access_denied"),
+                String::new(),
+            ),
+            (
+                format!("{CALLBACK_PATH}?error=access_denied&state=short"),
+                String::new(),
+            ),
         ] {
             let response = app
                 .clone()
@@ -1454,8 +1457,11 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             let location = response.headers()[header::LOCATION].to_str().unwrap();
-            assert!(location.contains("/0x1/telegram/result?client_id=0x1&outcome=failed"));
-            assert!(!location.contains("code=") && !location.contains("state="));
+            assert!(
+                location.ends_with(&format!("/0x1/telegram/result?client_id=0x1#{fragment}")),
+                "{location}"
+            );
+            assert!(!location.contains("code=") && !location.contains("outcome="));
             assert!(!response.headers().contains_key(header::SET_COOKIE));
         }
     }

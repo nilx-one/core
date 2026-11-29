@@ -67,16 +67,16 @@ Forwarding the link does not help someone else: their Telegram signs their
 own account. Outside Telegram there is no `initData`, so only the AIS link
 can bind.
 
-After code exchange Core redirects the browser to the configured AIS issuer at
-`/0x1/telegram/result`. The verified flow carries its spent state in the
-URL fragment. The authorization code stays at the Core callback. AIS owns
-the result page, styles, and Avaia reactions. Its success page plays the sign-in stages, taps Telegram's haptic engine and
-closes the Mini App through the Mini App bridge, with one inline script and
-style admitted by their CSP hashes. The player is back in the chat, where the
-bot has already claimed the login. The stages say that an account and its
-Bond are created only on a first sign-in, when no 0x1 profile exists yet for
-the AIS identity (`telegram_login_returns`); a returning sign-in plays the
-sign-in stages instead and creates nothing.
+After the callback Core redirects the browser to the configured AIS issuer at
+`/0x1/telegram/result?client_id=…`. The redirect says nothing about the
+outcome. When the callback has recorded one for its state (the code exchange
+was attempted, or AIS answered with an error for a well-formed state), that
+spent state rides in the URL fragment and the result page reads the stage
+from the progress route below; a callback refused before that (malformed,
+rate-limited) sends no state and the page shows a failure. The authorization
+code stays at the Core callback. AIS owns the result page, its styles and
+Avaia's reactions, taps Telegram's haptic engine and closes the Mini App
+through the Mini App bridge.
 
 ### Chat activation
 
