@@ -17,6 +17,13 @@ ignore = [
     # only its own server-side database files. The fix is in libsqlite3-sys >= 0.39,
     # but sqlx-sqlite (0.8.6, and the latest, 0.9.0) requires < 0.38, so no dependency
     # update reaches it. Drop this once sqlx accepts libsqlite3-sys 0.39.
+    # curve25519-dalek's AVX-512 backend can miscompute a scalar multiplication on an
+    # attacker-chosen point. In 4.0.0-4.1.3 that backend is selected only on a nightly
+    # compiler with avx512ifma/avx512vl at run time; Core builds on stable 1.98.0
+    # (rust-toolchain.toml) with no target-cpu or backend cfg, so it uses the serial or
+    # AVX2 backend. ed25519-dalek 2.2.0 requires curve25519-dalek ^4, so no fixed release
+    # is reachable. Drop this once ed25519-dalek accepts a fixed curve25519-dalek.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; 4.x selects it only on nightly, Core builds on stable; ed25519-dalek pins ^4" },
     { id = "RUSTSEC-2026-0459", reason = "local-only; Core opens its own database files; sqlx caps libsqlite3-sys below the fixed 0.39" },
 ]
 
