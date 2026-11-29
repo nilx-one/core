@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS product_activation_requests (
     sync_digest TEXT COLLATE BINARY CHECK (length(sync_digest) = 64),
     requester_keeps_state INTEGER NOT NULL DEFAULT 1 CHECK (requester_keeps_state IN (0, 1)),
     approver_keeps_state INTEGER NOT NULL DEFAULT 1 CHECK (approver_keeps_state IN (0, 1)),
+    requester_place TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
 ) STRICT;
 
@@ -119,4 +120,31 @@ CREATE TABLE IF NOT EXISTS product_parking_parts (
     part_offset INTEGER NOT NULL CHECK (part_offset >= 0),
     data BLOB NOT NULL,
     PRIMARY KEY (token_hash, part_offset)
+) STRICT;
+
+-- A sign-in attempt from another client that the active client did not
+-- answer within RESPOND_SECONDS: its request expired while still pending.
+-- The owner's active client that keeps its state on its device is shown the
+-- latest one until the owner dismisses it ("it was me") or changes the
+-- password. A chat that was active hears it from the bot instead, so no row
+-- is kept for it.
+CREATE TABLE IF NOT EXISTS product_missed_sign_ins (
+    request_id TEXT PRIMARY KEY NOT NULL COLLATE BINARY CHECK (length(request_id) = 32),
+    issuer TEXT NOT NULL COLLATE BINARY,
+    subject TEXT NOT NULL COLLATE BINARY,
+    label TEXT NOT NULL,
+    place TEXT NOT NULL DEFAULT '',
+    attempted_at INTEGER NOT NULL CHECK (attempted_at >= 0),
+    FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS product_missed_sign_ins_by_owner
+ON product_missed_sign_ins (issuer, subject, attempted_at);
+
+-- Security events from the identity service (docs/client-activation.md,
+-- "Password change"), by `jti`, so a redelivered event acts once. Kept for
+-- as long as an event is accepted.
+CREATE TABLE IF NOT EXISTS ais_security_events (
+    jti TEXT PRIMARY KEY NOT NULL COLLATE BINARY CHECK (length(jti) BETWEEN 1 AND 128),
+    received_at INTEGER NOT NULL CHECK (received_at >= 0)
 ) STRICT;

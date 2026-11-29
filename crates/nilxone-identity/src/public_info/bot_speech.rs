@@ -164,7 +164,7 @@ mod tests {
             .await
             .unwrap();
         repository
-            .open_session(&owner, TOKEN, "Telegram · Chat", None, NOW, NOW + 1_000)
+            .open_session(&owner, TOKEN, "Telegram · Chat", "", None, NOW, NOW + 1_000)
             .await
             .unwrap();
         sqlx::query(

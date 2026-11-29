@@ -11,7 +11,7 @@ The source contract is 0x1 `documents/15-devices-and-recovery.md` (Single Active
 
 A Bond's signed-in clients are product sessions. A session is **active** or **inactive** and nothing else. At most one session of a Bond is active, and only the active one acts for the Bond.
 
-- Signing in makes a session active only when the Bond has no live active session. Otherwise it starts inactive. A password, an email or any other sign-in never takes activity away from another client.
+- Signing in makes a session active only when the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
 - A signed-in inactive session becomes active in one way: it asks, the active client agrees inside its own session, the active client uploads its data, the asking client fetches all of it and proves that, and only then Core switches.
 - Agreeing needs no second factor: no password again and no passkey.
 - There is no objection window, no other confirmation route and no recovery here. Recovery exists only through a BondChain (`REC-REQ`).
@@ -22,6 +22,8 @@ A Bond's signed-in clients are product sessions. A session is **active** or **in
 `PublicInfoRepository::open_session(owner, token_hash, client_label, supersede_token_hash, now, expires_at)` returns whether the session is the active client.
 
 - `client_label` names the device and host to the Bond's other clients, such as `iPhone · Telegram`: at most 80 bytes, no control characters. The host derives it; Core only stores it.
+- `client_place` is where the client signed in from, coarse, such as `Kyiv, UA`: the same bounds, empty when unknown. The host reads it from its edge's location headers (city and country); Core stores it and shows it to the owner's other clients, and trusts it for nothing.
+- A session that opens inactive makes its request in the same transaction (`request_activation` as below). A refusal, such as the hourly limit, never refuses the sign-in: the session stays inactive and may still ask itself. The Telegram chat's sign-in does not ask (see below).
 - `supersede_token_hash` is the session the same browser presented when it signed in again. It is closed first, in the same transaction, so signing in again on the active client keeps it active. A session of another Bond is never closed this way.
 - `close_session(token_hash, now)` is sign-out. It ends the session's part in an open request: the asking client leaving cancels it, the active client leaving interrupts it. When the active client signs out, the Bond has no active client until the next sign-in.
 - `restore_session` restores inactive sessions too. An inactive session identifies its owner and may read.
@@ -115,6 +117,23 @@ The contents are bounded by this contract, as the minimal option the specificati
 
 The second list is not a detail of this feature. 0x1 `documents/17-protocol-constants-and-open-questions.md` requires a protocol-version change for any change to plaintext boundaries, and signing authority moves only as `documents/15-devices-and-recovery.md` defines. The data is not a recovery archive. Widening it needs that decision first.
 
+## A missed sign-in attempt
+
+A request that is still `pending` when `RESPOND_SECONDS` run out, while the asking client is still signed in, is a **missed sign-in attempt**. It becomes `expired` as before, and in the same transaction:
+
+- when the active client keeps its state on its device, Core keeps the attempt (`product_missed_sign_ins`: the request id, the asking client's label and place, when it asked). The active client's `ActivationState` carries the latest one as `missed_attempt` (`id`, `label`, `place`, `attempted_at`) on every read, also after it signs in again, until it is dismissed or the password changes;
+- when the active client is the Telegram chat, the bot hears it as a `sign_in_attempt_missed` notification (`docs/bot-notifications.md`) and nothing is kept.
+
+A declined, cancelled, superseded or interrupted request is no missed attempt, nor is one whose asking client signed out first. As everywhere here there is no background sweep: the active client's next read finds the request ran out, and for a chat the bot's pull is that read.
+
+A client shows the same text and the same actions on both occasions, while the request is open and once it was missed: "a sign-in attempt from {label}, {place} was noticed", then "not you?", which opens the identity service's password change (`{issuer}/password?client_id=0x1`). While the request is open it also offers approve and decline; once it was missed, "it was me", which is `dismiss_missed_attempt` (`POST /api/v1/session/activation/missed/{id}/dismiss`). Dismissing is idempotent; any live session of the owner may do it.
+
+## Password change
+
+The identity service owns the password. When a person changes it, AIS delivers a Security Event Token (RFC 8417, `nilxone_api::security_events`) to the events URI each client registered with it: a compact JWT, `typ` `secevent+jwt`, signed EdDSA with the same issuer key as its `id_token`s, so Core verifies it against the issuer's JWKS and no shared secret exists. It names the client's pairwise `sub` and carries exactly one event, `https://aiaiaiai.org/secevent/password-changed`.
+
+The host serves `POST /api/v1/ais/events` (body: the token) and calls `PublicInfoService::receive_security_event`. One transaction records the `jti` and ends every session of that person, the chat's included (each through sign-out, so open requests end as there), and forgets their missed attempts. The next sign-in is the active client. A redelivered `jti` changes nothing. The answer is `202`, `400` for a token that does not verify, and `503` when the issuer's keys or the store did not answer, so AIS retries. An event older than seven days is refused.
+
 ## Progress
 
 Every open request, and a completed one, carries `progress`, the same for both clients (`HandoffProgress::project`):
@@ -170,6 +189,7 @@ The host serves these paths (`nilxone_api::activation`) and applies its own sess
 | `GET /api/v1/session/parked?offset=`, answers raw bytes | active, keeps state | `download_parked_part` |
 | `PUT /api/v1/session/parked?offset=&total_bytes=`, raw bytes | active, keeps state | `park_part` |
 | `POST /api/v1/session/parked/ack`, `{"digest": …}` | active, keeps state | `acknowledge_parked` |
+| `POST /api/v1/session/activation/missed/{id}/dismiss` | any session | `dismiss_missed_attempt` |
 
 A refusal is `ActivationError::Refused`; the host answers its `code()` and `http_status()` in the common error body.
 
@@ -193,7 +213,7 @@ These are Core's drafts and are not confirmed product parameters.
 
 | Constant | Value |
 | --- | --- |
-| `RESPOND_SECONDS` | 120: the active client's time to answer. |
+| `RESPOND_SECONDS` | 900: the active client's time to answer; an unanswered request is then a missed sign-in attempt (owner decision of 2026-11-29). |
 | `UPLOAD_SECONDS` | 120: its time to upload the next part, after agreeing and after every part. |
 | `SYNC_SECONDS` | 600: the asking client's time to fetch and complete, once the upload is whole. |
 | `SYNC_MAX_BYTES` | 16 MiB. |

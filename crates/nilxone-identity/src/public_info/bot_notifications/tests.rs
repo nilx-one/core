@@ -36,7 +36,7 @@ async fn sign_in(
         .await
         .unwrap();
     repository
-        .open_session(&owner, &token(name), label, None, NOW, NOW + DAY)
+        .open_session(&owner, &token(name), label, "", None, NOW, NOW + DAY)
         .await
         .unwrap()
 }
@@ -59,6 +59,7 @@ fn find(dedupe: &str, rarity: NotificationRarity) -> NewBotNotification {
         kind: NotificationKind::Find,
         rarity: Some(rarity),
         label: Some("Old key".into()),
+        place: None,
         request_id: None,
         dedupe: dedupe.into(),
     }

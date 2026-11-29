@@ -362,7 +362,7 @@ mod tests {
             .unwrap();
         let token = "a".repeat(64);
         repository
-            .open_session(&owner, &token, "Telegram · Chat", None, now, now + 1000)
+            .open_session(&owner, &token, "Telegram · Chat", "", None, now, now + 1000)
             .await
             .unwrap();
         sqlx::query(

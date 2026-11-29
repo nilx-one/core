@@ -44,7 +44,7 @@ async fn active_owner(
     let token_hash = format!("{:x<64}", sign_in.subject);
     assert!(
         repository
-            .open_session(&owner, &token_hash, "", None, NOW, NOW + 3_600)
+            .open_session(&owner, &token_hash, "", "", None, NOW, NOW + 3_600)
             .await
             .unwrap(),
         "the first session of a profile is its active client"
@@ -109,9 +109,11 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
     assert_eq!(
         tables,
         [
+            "ais_security_events",
             "bot_notifications",
             "product_activation_requests",
             "product_activation_sync",
+            "product_missed_sign_ins",
             "product_parked_payload_parts",
             "product_parked_payloads",
             "product_parking",
@@ -517,7 +519,7 @@ async fn a_session_restores_its_owner_until_it_expires_or_is_closed() {
         .await
         .unwrap();
     repository
-        .open_session(&owner, TOKEN_HASH, "", None, NOW, NOW + 60)
+        .open_session(&owner, TOKEN_HASH, "", "", None, NOW, NOW + 60)
         .await
         .unwrap();
 
@@ -581,17 +583,17 @@ async fn a_session_is_refused_or_dies_when_its_binding_does_not_hold() {
     // No lifetime, and no second session under one token digest.
     assert!(matches!(
         repository
-            .open_session(&owner, TOKEN_HASH, "", None, NOW, NOW)
+            .open_session(&owner, TOKEN_HASH, "", "", None, NOW, NOW)
             .await,
         Err(PublicInfoError::InvalidSession)
     ));
     repository
-        .open_session(&owner, TOKEN_HASH, "", None, NOW, NOW + 60)
+        .open_session(&owner, TOKEN_HASH, "", "", None, NOW, NOW + 60)
         .await
         .unwrap();
     assert!(matches!(
         repository
-            .open_session(&other, TOKEN_HASH, "", None, NOW, NOW + 60)
+            .open_session(&other, TOKEN_HASH, "", "", None, NOW, NOW + 60)
             .await,
         Err(PublicInfoError::InvalidSession)
     ));
@@ -620,7 +622,7 @@ async fn a_session_is_refused_or_dies_when_its_binding_does_not_hold() {
 
     // A deleted profile takes its sessions with it and cannot open new ones.
     repository
-        .open_session(&other, OTHER_HASH, "", None, NOW, NOW + 60)
+        .open_session(&other, OTHER_HASH, "", "", None, NOW, NOW + 60)
         .await
         .unwrap();
     sqlx::query("DELETE FROM public_profiles WHERE subject = 'subject-2'")
@@ -636,7 +638,7 @@ async fn a_session_is_refused_or_dies_when_its_binding_does_not_hold() {
     );
     assert!(matches!(
         repository
-            .open_session(&other, OTHER_HASH, "", None, NOW, NOW + 60)
+            .open_session(&other, OTHER_HASH, "", "", None, NOW, NOW + 60)
             .await,
         Err(PublicInfoError::ProfileGone)
     ));
@@ -654,16 +656,16 @@ async fn opening_a_session_drops_the_owners_expired_ones_only() {
         .await
         .unwrap();
     repository
-        .open_session(&owner, TOKEN_HASH, "", None, NOW, NOW + 10)
+        .open_session(&owner, TOKEN_HASH, "", "", None, NOW, NOW + 10)
         .await
         .unwrap();
     repository
-        .open_session(&other, OTHER_HASH, "", None, NOW, NOW + 10)
+        .open_session(&other, OTHER_HASH, "", "", None, NOW, NOW + 10)
         .await
         .unwrap();
     let third = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     repository
-        .open_session(&owner, third, "", None, NOW + 20, NOW + 80)
+        .open_session(&owner, third, "", "", None, NOW + 20, NOW + 80)
         .await
         .unwrap();
     let left: Vec<String> =
@@ -672,4 +674,61 @@ async fn opening_a_session_drops_the_owners_expired_ones_only() {
             .await
             .unwrap();
     assert_eq!(left, [third, OTHER_HASH]);
+}
+
+#[tokio::test]
+async fn an_older_notification_queue_is_widened_and_keeps_its_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}",
+        directory.path().join("narrow.sqlite").display()
+    );
+    let before = PublicInfoRepository::connect(&url).await.unwrap();
+    before
+        .attach(&identity("subject-1", None, NOW))
+        .await
+        .unwrap();
+    // The queue as the previous runtime created it.
+    sqlx::raw_sql(
+        "DROP TABLE bot_notifications; \
+         CREATE TABLE bot_notifications ( \
+           id INTEGER PRIMARY KEY AUTOINCREMENT, \
+           issuer TEXT NOT NULL COLLATE BINARY, subject TEXT NOT NULL COLLATE BINARY, \
+           kind TEXT NOT NULL CHECK (kind IN ('activation_requested', 'find', 'orb', 'landmark')), \
+           rarity TEXT, label TEXT, request_id TEXT, dedupe TEXT NOT NULL, \
+           created_at INTEGER NOT NULL, UNIQUE (issuer, subject, kind, dedupe), \
+           FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) \
+             ON DELETE CASCADE) STRICT; \
+         CREATE INDEX bot_notifications_by_owner ON bot_notifications (issuer, subject, id); \
+         INSERT INTO bot_notifications (id, issuer, subject, kind, label, dedupe, created_at) \
+         VALUES (7, 'https://auth.aiaiaiai.org', 'subject-1', 'find', 'Old key', 'a', 1);",
+    )
+    .execute(&before.pool)
+    .await
+    .unwrap();
+    before.pool.close().await;
+
+    let after = PublicInfoRepository::connect(&url).await.unwrap();
+    let kept: (i64, String, Option<String>) =
+        sqlx::query_as("SELECT id, kind, place FROM bot_notifications")
+            .fetch_one(&after.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, (7, "find".to_owned(), None));
+    sqlx::query(
+        "INSERT INTO bot_notifications (issuer, subject, kind, label, place, dedupe, created_at) \
+         VALUES ('https://auth.aiaiaiai.org', 'subject-1', 'sign_in_attempt_missed', 'Mac', \
+                 'Kyiv, UA', 'b', 2)",
+    )
+    .execute(&after.pool)
+    .await
+    .unwrap();
+    let next: i64 = sqlx::query_scalar("SELECT MAX(id) FROM bot_notifications")
+        .fetch_one(&after.pool)
+        .await
+        .unwrap();
+    assert_eq!(next, 8);
+    // Opening it again changes nothing.
+    after.pool.close().await;
+    PublicInfoRepository::connect(&url).await.unwrap();
 }

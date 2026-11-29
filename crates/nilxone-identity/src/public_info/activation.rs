@@ -12,8 +12,9 @@
 
 use nilxone_api::activation::{
     ActivationRefusal, ActivationRequestView, ActivationRole, ActivationState, ActivationStatus,
-    ClientState, HandoffProgress, ParkedView, REQUESTS_PER_HOUR, RESPOND_SECONDS, SYNC_SECONDS,
-    SyncDigest, UPLOAD_SECONDS, UploadPartQuery, is_request_id, is_sync_digest, sync_part_len,
+    ClientState, HandoffProgress, MissedAttemptView, ParkedView, REQUESTS_PER_HOUR,
+    RESPOND_SECONDS, SYNC_SECONDS, SyncDigest, UPLOAD_SECONDS, UploadPartQuery, is_request_id,
+    is_sync_digest, sync_part_len,
 };
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction, sqlite::SqliteRow};
 
@@ -23,7 +24,7 @@ const HOUR_SECONDS: i64 = 60 * 60;
 const REQUEST_COLUMNS: &str = "id, requester_token_hash, approver_token_hash, requester_label, \
                                approver_label, epoch, status, created_at, deadline, sync_total, \
                                sync_uploaded, sync_delivered, requester_keeps_state, \
-                               approver_keeps_state";
+                               approver_keeps_state, requester_place";
 
 /// Why an activation step did nothing.
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +51,7 @@ struct Session {
     subject: String,
     active: bool,
     client_label: String,
+    client_place: String,
     epoch: i64,
 }
 
@@ -73,6 +75,8 @@ struct Request {
     /// False when the client that was active keeps no device state: its
     /// data is parked already, so its approval is the switch.
     approver_keeps_state: bool,
+    /// Where the asking client signed in from; empty when unknown.
+    requester_place: String,
 }
 
 impl Request {
@@ -93,6 +97,7 @@ impl Request {
             status: self.status,
             from_label: self.approver_label.clone(),
             to_label: self.requester_label.clone(),
+            to_place: place(&self.requester_place),
             created_at: unsigned(self.created_at)?,
             deadline: self
                 .status
@@ -242,6 +247,37 @@ impl PublicInfoRepository {
             digest,
             clock(now)?,
         )
+        .await;
+        settle(transaction, result).await
+    }
+
+    /// The owner says the missed sign-in attempt `id` was theirs: it is no
+    /// longer shown. Any live session of the owner may say so. Again, or for
+    /// an attempt already gone, it only answers the state.
+    pub async fn dismiss_missed_attempt(
+        &self,
+        token_hash: &str,
+        id: &str,
+        now: u64,
+    ) -> Result<ActivationState, ActivationError> {
+        if !is_request_id(id) {
+            return Err(ActivationRefusal::RequestNotFound.into());
+        }
+        let now = clock(now)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = async {
+            let session = live_session(&mut transaction, token_hash, now).await?;
+            sqlx::query(
+                "DELETE FROM product_missed_sign_ins \
+                 WHERE request_id = ? AND issuer = ? AND subject = ?",
+            )
+            .bind(id)
+            .bind(&session.issuer)
+            .bind(&session.subject)
+            .execute(&mut *transaction)
+            .await?;
+            state_with(&mut transaction, &session, now, None).await
+        }
         .await;
         settle(transaction, result).await
     }
@@ -600,8 +636,8 @@ async fn request(
         "INSERT INTO product_activation_requests \
          (id, issuer, subject, requester_token_hash, approver_token_hash, requester_label, \
           approver_label, epoch, status, created_at, deadline, requester_keeps_state, \
-          approver_keeps_state) \
-         VALUES (lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) \
+          approver_keeps_state, requester_place) \
+         VALUES (lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) \
          RETURNING {REQUEST_COLUMNS}"
     ))
     .bind(&session.issuer)
@@ -615,6 +651,7 @@ async fn request(
     .bind(deadline(now, RESPOND_SECONDS))
     .bind(requester_keeps_state)
     .bind(approver_keeps_state)
+    .bind(&session.client_place)
     .fetch_one(&mut *connection)
     .await?;
     let created = decode(&row)?;
@@ -629,6 +666,7 @@ async fn request(
                 kind: nilxone_api::bot_notifications::NotificationKind::ActivationRequested,
                 rarity: None,
                 label: Some(session.client_label.clone()),
+                place: place(&session.client_place),
                 request_id: Some(created.id.clone()),
                 dedupe: created.id.clone(),
             },
@@ -1007,7 +1045,7 @@ async fn live_session(
     now: i64,
 ) -> Step<Session> {
     let row = sqlx::query(
-        "SELECT s.issuer, s.subject, s.active, s.client_label, p.session_epoch \
+        "SELECT s.issuer, s.subject, s.active, s.client_label, s.client_place, p.session_epoch \
          FROM product_sessions s JOIN public_profiles p \
            ON p.issuer = s.issuer AND p.subject = s.subject AND p.profile_id = s.profile_id \
          WHERE s.token_hash = ? AND s.expires_at > ?",
@@ -1023,6 +1061,7 @@ async fn live_session(
         subject: row.try_get("subject")?,
         active: row.try_get("active")?,
         client_label: row.try_get("client_label")?,
+        client_place: row.try_get("client_place")?,
         epoch: row.try_get("session_epoch")?,
     })
 }
@@ -1123,10 +1162,115 @@ async fn advance(
         Some(ActivationStatus::Expired)
     };
     if let Some(outcome) = outcome {
+        // Nobody answered in time while the asking client was still there:
+        // the owner is told of the attempt the next time it looks.
+        let unanswered = outcome == ActivationStatus::Expired
+            && request.status == ActivationStatus::Pending
+            && requester_is_live;
         close(connection, &request.id, outcome, now).await?;
         request.status = outcome;
+        if unanswered {
+            record_missed(connection, session, &request).await?;
+        }
     }
     Ok(request)
+}
+
+/// Keeps a request nobody answered as a missed sign-in attempt. The active
+/// client that keeps its state is shown it in its state; a chat that was
+/// active hears it from the bot.
+async fn record_missed(
+    connection: &mut SqliteConnection,
+    session: &Session,
+    request: &Request,
+) -> Result<(), sqlx::Error> {
+    if request.approver_keeps_state {
+        sqlx::query(
+            "INSERT INTO product_missed_sign_ins \
+             (request_id, issuer, subject, label, place, attempted_at) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (request_id) DO NOTHING",
+        )
+        .bind(&request.id)
+        .bind(&session.issuer)
+        .bind(&session.subject)
+        .bind(&request.requester_label)
+        .bind(&request.requester_place)
+        .bind(request.created_at)
+        .execute(&mut *connection)
+        .await?;
+        return Ok(());
+    }
+    super::bot_notifications::enqueue_in(
+        connection,
+        &session.issuer,
+        &session.subject,
+        &super::NewBotNotification {
+            kind: nilxone_api::bot_notifications::NotificationKind::SignInAttemptMissed,
+            rarity: None,
+            label: Some(request.requester_label.clone()),
+            place: place(&request.requester_place),
+            request_id: Some(request.id.clone()),
+            dedupe: request.id.clone(),
+        },
+        request.created_at,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A session that just opened inactive asks the active client, inside the
+/// sign-in's transaction. The sign-in stands whatever the request does: a
+/// refusal (the hourly limit, nobody active) leaves the session inactive
+/// without a request, and it may still ask itself.
+pub(super) async fn ask_on_sign_in(
+    connection: &mut SqliteConnection,
+    token_hash: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    match request(connection, token_hash, now, true).await {
+        Ok(_) | Err(ActivationError::Refused(_)) => Ok(()),
+        Err(ActivationError::Storage(error)) => Err(error),
+    }
+}
+
+/// Applies what is due on the open requests a Telegram chat must answer, so
+/// one nobody answered in time reaches the bot as a missed attempt. There is
+/// no background sweep: the bot's pull is the read that settles them.
+pub(super) async fn settle_chat_requests(
+    connection: &mut SqliteConnection,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let due = sqlx::query(&format!(
+        "SELECT {REQUEST_COLUMNS}, issuer AS owner_issuer, subject AS owner_subject \
+         FROM product_activation_requests \
+         WHERE approver_keeps_state = 0 AND status = 'pending' AND deadline <= ?"
+    ))
+    .bind(now)
+    .fetch_all(&mut *connection)
+    .await?;
+    for row in due {
+        let request = decode(&row)?;
+        let issuer: String = row.try_get("owner_issuer")?;
+        let subject: String = row.try_get("owner_subject")?;
+        let epoch = sqlx::query_scalar::<_, i64>(
+            "SELECT session_epoch FROM public_profiles WHERE issuer = ? AND subject = ?",
+        )
+        .bind(&issuer)
+        .bind(&subject)
+        .fetch_one(&mut *connection)
+        .await?;
+        let owner = Session {
+            token_hash: request.approver.clone(),
+            issuer,
+            subject,
+            active: true,
+            client_label: request.approver_label.clone(),
+            client_place: String::new(),
+            epoch,
+        };
+        advance(connection, &owner, request, now).await?;
+    }
+    Ok(())
 }
 
 /// Cancels every open request from a client without device state, made
@@ -1281,8 +1425,14 @@ async fn state_with(
             .as_ref()
             .map(|request| (request.role, request.status)),
     );
-    let parked = if session.active && keeps_state(connection, &session.token_hash).await? {
+    let keeps = session.active && keeps_state(connection, &session.token_hash).await?;
+    let parked = if keeps {
         parked_of(connection, session).await?
+    } else {
+        None
+    };
+    let missed_attempt = if keeps {
+        missed_of(connection, session).await?
     } else {
         None
     };
@@ -1294,7 +1444,32 @@ async fn state_with(
         active_client_label,
         request,
         parked,
+        missed_attempt,
     })
+}
+
+/// The owner's latest missed sign-in attempt, if it was not dismissed.
+async fn missed_of(
+    connection: &mut SqliteConnection,
+    session: &Session,
+) -> Result<Option<MissedAttemptView>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT request_id, label, place, attempted_at FROM product_missed_sign_ins \
+         WHERE issuer = ? AND subject = ? ORDER BY attempted_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&session.issuer)
+    .bind(&session.subject)
+    .fetch_optional(&mut *connection)
+    .await?;
+    row.map(|(id, label, stored_place, attempted_at)| {
+        Ok(MissedAttemptView {
+            id,
+            label,
+            place: place(&stored_place),
+            attempted_at: unsigned(attempted_at)?,
+        })
+    })
+    .transpose()
 }
 
 fn decode(row: &SqliteRow) -> Result<Request, sqlx::Error> {
@@ -1315,7 +1490,13 @@ fn decode(row: &SqliteRow) -> Result<Request, sqlx::Error> {
         sync_delivered: row.try_get("sync_delivered")?,
         requester_keeps_state: row.try_get("requester_keeps_state")?,
         approver_keeps_state: row.try_get("approver_keeps_state")?,
+        requester_place: row.try_get("requester_place")?,
     })
+}
+
+/// A stored place as the wire shows it: absent when unknown.
+fn place(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn deadline(now: i64, seconds: u64) -> i64 {

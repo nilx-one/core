@@ -11,9 +11,12 @@ CREATE TABLE IF NOT EXISTS bot_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     issuer TEXT NOT NULL COLLATE BINARY,
     subject TEXT NOT NULL COLLATE BINARY,
-    kind TEXT NOT NULL CHECK (kind IN ('activation_requested', 'find', 'orb', 'landmark')),
+    kind TEXT NOT NULL CHECK (kind IN (
+        'activation_requested', 'sign_in_attempt_missed', 'find', 'orb', 'landmark'
+    )),
     rarity TEXT CHECK (rarity IS NULL OR rarity IN ('rare', 'special', 'exclusive', 'legendary')),
     label TEXT CHECK (label IS NULL OR length(CAST(label AS BLOB)) <= 80),
+    place TEXT CHECK (place IS NULL OR length(CAST(place AS BLOB)) <= 80),
     request_id TEXT COLLATE BINARY CHECK (request_id IS NULL OR length(request_id) = 32),
     dedupe TEXT NOT NULL COLLATE BINARY CHECK (length(dedupe) BETWEEN 1 AND 128),
     created_at INTEGER NOT NULL CHECK (created_at >= 0),

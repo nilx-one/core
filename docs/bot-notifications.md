@@ -11,14 +11,17 @@ The back-end is the single source of what happened to a Bond. While the person p
 
 | `kind` | When | Carries |
 | --- | --- | --- |
-| `activation_requested` | A device asks to take over while the chat is the active client. | `label` (the device), `request_id` to answer with |
+| `activation_requested` | A device signs in or asks to take over while the chat is the active client. | `label` (the device), `place` (coarse, when known), `request_id` to answer with |
+| `sign_in_attempt_missed` | Nobody answered that request within fifteen minutes (`docs/client-activation.md`, missed sign-in attempt). | `label`, `place`, `request_id` |
 | `find` | The Bond picked up a find of a notable rarity. | `rarity`, `label` (the item, if named) |
 | `orb` | The Bond picked up an experience orb of a notable rarity. | `rarity` |
 | `landmark` | The Bond reached a landmark of a notable rarity. | `rarity`, `label` (the landmark, if named) |
 
 Notable means Rare, Special and Exclusive. A rarity is told by the scale its object lives on now: finds still roll on the legacy catalog (`rare`, `legendary`) until it migrates (`docs/rarity-v3.md`); orbs and landmarks use `RarityV3` (`rare`, `special`, `exclusive`). A legacy `legendary` is never told as `special` or `exclusive`.
 
-Only `activation_requested` is produced by Core itself (`request_activation`, when the session that has to agree is the chat's). Finds, orbs and landmarks are queued by the back-end where it learns of them, with `enqueue_bot_notification`.
+The bot words both as the other clients do: "a sign-in attempt from {label}, {place} was noticed", with "not you?" leading to the identity service's password change. For a request it adds approve and decline; for a missed attempt, "it was me", which only removes the message.
+
+Only `activation_requested` and `sign_in_attempt_missed` are produced by Core itself (`request_activation` and a sign-in, when the session that has to agree is the chat's; the bot's pull settles the request that ran out). Finds, orbs and landmarks are queued by the back-end where it learns of them, with `enqueue_bot_notification`.
 
 ## Rules
 
