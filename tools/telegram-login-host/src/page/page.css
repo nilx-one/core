@@ -78,12 +78,30 @@ body {
   content: ''; position: absolute; inset: 22% 10% 22% 16%; border-radius: 45%; background: #12162a;
 }
 .world-avaia span {
+  transition: transform 260ms ease, border-color 260ms ease, box-shadow 260ms ease;
   position: absolute; top: 42%; width: 0.5rem; height: 0.28rem;
   border: 2px solid var(--w-glow); border-bottom: 0; border-radius: 1rem 1rem 0 0;
   box-shadow: 0 -2px 8px var(--w-glow);
 }
 .world-avaia span:first-child { left: 34%; }
 .world-avaia span:last-child { left: 58%; }
+/* One face throughout the action, including the server-rendered failure. */
+.world-avaia::after {
+  content: ''; position: absolute; top: 55%; left: 44%; width: 18%; height: 10%;
+  border-bottom: 2px solid var(--w-glow); border-radius: 0 0 50% 50%;
+  opacity: 0; transform: scaleX(0.6);
+  transition: opacity 260ms ease, transform 260ms ease, border-color 260ms ease;
+}
+[data-avaia-mood="happy"] .world-avaia { --w-glow: #84ffc2; }
+[data-avaia-mood="happy"] .world-avaia::after { opacity: 1; transform: scaleX(1.25); }
+[data-avaia-mood="impatient"] .world-avaia { --w-glow: #ffcf83; }
+[data-avaia-mood="impatient"] .world-avaia span:first-child { transform: rotate(18deg) scaleY(0.6); }
+[data-avaia-mood="impatient"] .world-avaia span:last-child { transform: rotate(-18deg) scaleY(0.6); }
+[data-avaia-mood="impatient"] .world-avaia::after { opacity: 1; transform: scaleY(0.55) rotate(-9deg); }
+[data-avaia-mood="sad"] .world-avaia { --w-glow: #ffc2cf; }
+[data-avaia-mood="sad"] .world-avaia span:first-child { transform: rotate(-22deg); }
+[data-avaia-mood="sad"] .world-avaia span:last-child { transform: rotate(22deg); }
+[data-avaia-mood="sad"] .world-avaia::after { opacity: 1; transform: scaleY(-1); }
 .world-blossom--right { right: -7rem; transform: scaleX(-1) rotate(10deg); }
 
 main {
@@ -176,5 +194,5 @@ button {
   .world-blossom { width: 14rem; height: 11rem; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .stages, .stage, .after { transition: none; }
+  .stages, .stage, .after, .world-avaia span, .world-avaia::after { transition: none; }
 }

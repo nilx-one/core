@@ -137,12 +137,16 @@ pub(crate) fn callback_page(outcome: Outcome) -> Response {
         Outcome::Returning => (StatusCode::OK, success_body(&RETURNING_STAGES)),
         Outcome::Failed => (StatusCode::BAD_REQUEST, FAILURE_BODY.to_owned()),
     };
+    let mood = match outcome {
+        Outcome::Failed => "sad",
+        Outcome::FirstSignIn | Outcome::Returning => "neutral",
+    };
     let html = format!(
         "<!doctype html><html lang=\"uk\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\
          <meta name=\"referrer\" content=\"no-referrer\"><title>0x1</title>\
          <style>{STYLE}</style></head>\
-         <body>{SCENE}<main>{body}</main><script>{SCRIPT}</script></body></html>"
+         <body data-avaia-mood=\"{mood}\">{SCENE}<main>{body}</main><script>{SCRIPT}</script></body></html>"
     );
     let mut response = (status, html).into_response();
     let headers = response.headers_mut();

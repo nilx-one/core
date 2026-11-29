@@ -45,6 +45,15 @@
   send('web_app_set_header_color', { color: '#6f7fc4' });
   send('web_app_set_background_color', { color: '#6f7fc4' });
 
+  var waitTimer = setTimeout(function () {
+    document.body.dataset.avaiaMood = 'impatient';
+  }, 5000);
+
+  function finishReaction(mood) {
+    clearTimeout(waitTimer);
+    document.body.dataset.avaiaMood = mood;
+  }
+
   function show(list, count) {
     list.style.setProperty('--shown', String(count));
     list.children[count - 1].classList.add('shown');
@@ -86,6 +95,7 @@
     if (back) back.hidden = true;
   }
   function refuse(text) {
+    finishReaction('sad');
     var list = approval.hidden ? result : approval;
     result.hidden = list !== result;
     approval.hidden = list !== approval;
@@ -97,6 +107,7 @@
     haptic('error');
   }
   function signedIn() {
+    finishReaction('happy');
     if (approval.hidden) {
       play(result, 0);
     } else {
