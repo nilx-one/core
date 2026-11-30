@@ -19,7 +19,7 @@ A Bond's signed-in clients are product sessions. A session is **active** or **in
 
 ## Sessions
 
-`PublicInfoRepository::open_session(owner, token_hash, client_label, supersede_token_hash, now, expires_at)` returns whether the session is the active client.
+`PublicInfoRepository::open_session(owner, token_hash, client_label, client_place, supersede_token_hash, now, expires_at)` returns whether the session is the active client.
 
 - `client_label` names the device and host to the Bond's other clients, such as `iPhone · Telegram`: at most 80 bytes, no control characters. The host derives it; Core only stores it.
 - `client_place` is where the client signed in from, coarse, such as `Kyiv, UA`: the same bounds, empty when unknown. The host reads it from its edge's location headers (city and country); Core stores it and shows it to the owner's other clients, and trusts it for nothing.
