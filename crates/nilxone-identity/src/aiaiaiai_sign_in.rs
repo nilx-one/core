@@ -388,6 +388,23 @@ impl SignInClient {
         Ok((identity, bound, tokens.telegram_init_data))
     }
 
+    /// Verifies a security event the issuer delivered to this client,
+    /// against the issuer's current keys.
+    pub async fn verify_security_event(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<SecurityEvent, SignInError> {
+        let keys = self.signing_keys().await?;
+        verify_security_event(
+            token,
+            &keys,
+            self.config.issuer(),
+            &self.config.client_id,
+            now,
+        )
+    }
+
     async fn signing_keys(&self) -> Result<JsonWebKeySet, SignInError> {
         let url = self
             .config
@@ -593,6 +610,128 @@ fn verify_id_token_with_binding(
     ))
 }
 
+/// A verified security event from the issuer
+/// (`nilxone_api::security_events`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecurityEvent {
+    pub issuer: String,
+    /// The client's pairwise subject of the person it concerns.
+    pub subject: String,
+    /// The event's id; act on it once.
+    pub jti: String,
+    pub kind: nilxone_api::security_events::SecurityEventKind,
+    pub issued_at: u64,
+}
+
+#[derive(Deserialize)]
+struct EventHeader {
+    alg: String,
+    kid: Option<String>,
+    typ: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EventClaims {
+    iss: String,
+    aud: Audience,
+    iat: u64,
+    jti: String,
+    sub: String,
+    events: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Verifies a compact security event token against the issuer's keys:
+/// EdDSA only, `typ` `secevent+jwt`, this issuer and this client as the
+/// only audience, issued at most `MAX_AGE_SECONDS` ago and not in the
+/// future, and exactly one event type, one this client acts on. An
+/// `id_token` is never an event: it has no `typ` and no `events`.
+pub fn verify_security_event(
+    token: &str,
+    keys: &JsonWebKeySet,
+    issuer: &str,
+    client_id: &str,
+    now: u64,
+) -> Result<SecurityEvent, SignInError> {
+    use nilxone_api::security_events::{
+        JTI_MAX_BYTES, MAX_AGE_SECONDS, SecurityEventKind, TOKEN_MAX_BYTES, TOKEN_TYPE,
+    };
+    if token.len() > TOKEN_MAX_BYTES {
+        return Err(SignInError::InvalidToken("format"));
+    }
+    let mut parts = token.split('.');
+    let (Some(header_part), Some(claims_part), Some(signature_part), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(SignInError::InvalidToken("format"));
+    };
+    let header: EventHeader = decode_json(header_part, "header")?;
+    if header.alg != ALGORITHM {
+        return Err(SignInError::InvalidToken("algorithm"));
+    }
+    if header.typ.as_deref() != Some(TOKEN_TYPE) {
+        return Err(SignInError::InvalidToken("type"));
+    }
+    let key = signing_key(keys, header.kid.as_deref())?;
+    let signature_bytes = URL_SAFE_NO_PAD
+        .decode(signature_part)
+        .map_err(|_| SignInError::InvalidToken("signature"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| SignInError::InvalidToken("signature"))?;
+    let signed = &token[..header_part.len() + 1 + claims_part.len()];
+    key.verify_strict(signed.as_bytes(), &signature)
+        .map_err(|_| SignInError::InvalidToken("signature"))?;
+    let claims: EventClaims = decode_json(claims_part, "claims")?;
+    if claims.iss != issuer {
+        return Err(SignInError::InvalidToken("issuer"));
+    }
+    let audience_ok = match &claims.aud {
+        Audience::One(value) => value == client_id,
+        Audience::Many(values) => values.len() == 1 && values[0] == client_id,
+    };
+    if !audience_ok {
+        return Err(SignInError::InvalidToken("audience"));
+    }
+    if claims.iat > now.saturating_add(LEEWAY_SECONDS) {
+        return Err(SignInError::InvalidToken("issued_in_future"));
+    }
+    if claims.iat.saturating_add(MAX_AGE_SECONDS) < now {
+        return Err(SignInError::InvalidToken("expired"));
+    }
+    if claims.jti.is_empty()
+        || claims.jti.len() > JTI_MAX_BYTES
+        || !claims
+            .jti
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(SignInError::InvalidToken("jti"));
+    }
+    if claims.sub.is_empty()
+        || claims.sub.len() > MAX_SUBJECT_BYTES
+        || claims
+            .sub
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(SignInError::InvalidToken("subject"));
+    }
+    let mut events = claims.events.iter();
+    let (Some((uri, body)), None) = (events.next(), events.next()) else {
+        return Err(SignInError::InvalidToken("events"));
+    };
+    let kind = SecurityEventKind::parse(uri).ok_or(SignInError::InvalidToken("events"))?;
+    if !body.is_object() {
+        return Err(SignInError::InvalidToken("events"));
+    }
+    Ok(SecurityEvent {
+        issuer: claims.iss,
+        subject: claims.sub,
+        jti: claims.jti,
+        kind,
+        issued_at: claims.iat,
+    })
+}
+
 fn decode_json<T: for<'de> Deserialize<'de>>(
     part: &str,
     what: &'static str,
@@ -791,6 +930,15 @@ impl SignInFlow {
             SignInFlowPurpose::Product => TRANSACTION_DOMAIN,
             SignInFlowPurpose::LegacyMigration => MIGRATION_TRANSACTION_DOMAIN,
         }
+    }
+
+    /// [`SignInClient::verify_security_event`] for this flow's client.
+    pub async fn verify_security_event(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<SecurityEvent, SignInError> {
+        self.client.verify_security_event(token, now).await
     }
 
     pub fn issuer(&self) -> &str {
@@ -1611,5 +1759,93 @@ mod tests {
     fn debug_output_never_shows_the_transaction_key() {
         let shown = format!("{:?}", flow());
         assert!(shown.contains("SecretDigester(<redacted>)"), "{shown}");
+    }
+
+    fn event_claims() -> serde_json::Value {
+        json!({
+            "iss": ISSUER, "aud": "0x1", "iat": NOW - 30, "jti": "evt-1",
+            "sub": "pairwise-subject",
+            "events": { nilxone_api::security_events::PASSWORD_CHANGED: {} },
+        })
+    }
+
+    fn event_header() -> serde_json::Value {
+        json!({ "alg": "EdDSA", "kid": "k1", "typ": "secevent+jwt" })
+    }
+
+    #[test]
+    fn a_security_event_verifies_only_as_the_issuer_sent_it() {
+        let key = signing_key();
+        let keys = key_set(&key, "k1");
+        let verify = |token: &str, now| verify_security_event(token, &keys, ISSUER, "0x1", now);
+        let event = verify(&sign(&key, event_header(), event_claims()), NOW).unwrap();
+        assert_eq!(
+            event,
+            SecurityEvent {
+                issuer: ISSUER.into(),
+                subject: "pairwise-subject".into(),
+                jti: "evt-1".into(),
+                kind: nilxone_api::security_events::SecurityEventKind::PasswordChanged,
+                issued_at: NOW - 30,
+            }
+        );
+        let refused = |header: serde_json::Value, claims: serde_json::Value| {
+            verify(&sign(&key, header, claims), NOW).unwrap_err()
+        };
+        // An id_token is not an event: it has no `typ`.
+        assert_eq!(
+            refused(json!({ "alg": "EdDSA", "kid": "k1" }), event_claims()),
+            SignInError::InvalidToken("type")
+        );
+        let mut other = event_claims();
+        other["aud"] = json!("prism");
+        assert_eq!(
+            refused(event_header(), other),
+            SignInError::InvalidToken("audience")
+        );
+        let mut other = event_claims();
+        other["iss"] = json!("https://evil.test");
+        assert_eq!(
+            refused(event_header(), other),
+            SignInError::InvalidToken("issuer")
+        );
+        let mut other = event_claims();
+        other["events"] = json!({ "https://example.test/unknown": {} });
+        assert_eq!(
+            refused(event_header(), other),
+            SignInError::InvalidToken("events")
+        );
+        let mut other = event_claims();
+        other["events"] = json!({});
+        assert_eq!(
+            refused(event_header(), other),
+            SignInError::InvalidToken("events")
+        );
+        let mut other = event_claims();
+        other["jti"] = json!("has space");
+        assert_eq!(
+            refused(event_header(), other),
+            SignInError::InvalidToken("jti")
+        );
+        let token = sign(&key, event_header(), event_claims());
+        let max_age = nilxone_api::security_events::MAX_AGE_SECONDS;
+        assert_eq!(
+            verify(&token, NOW + max_age).unwrap_err(),
+            SignInError::InvalidToken("expired")
+        );
+        assert_eq!(
+            verify(&token, NOW - 200).unwrap_err(),
+            SignInError::InvalidToken("issued_in_future")
+        );
+        // Another key's signature.
+        let forged = sign(
+            &SigningKey::from_bytes(&[9; 32]),
+            event_header(),
+            event_claims(),
+        );
+        assert_eq!(
+            verify(&forged, NOW).unwrap_err(),
+            SignInError::InvalidToken("signature")
+        );
     }
 }

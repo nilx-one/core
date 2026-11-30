@@ -47,10 +47,18 @@ pub const PARKED_PATH: &str = "/api/v1/session/parked";
 /// with this digest; the back-end deletes it.
 pub const PARKED_ACK_PATH: &str = "/api/v1/session/parked/ack";
 
+/// `POST`, no body: the owner says a missed sign-in attempt
+/// ([`MissedAttemptView`]) was theirs, and it is no longer shown. The
+/// "not you?" answer goes to the identity service's password change
+/// instead; changing the password there ends every session.
+pub const MISSED_DISMISS_PATH: &str = "/api/v1/session/activation/missed/{id}/dismiss";
+
 /// A request id is 16 random bytes in lowercase hex.
 pub const REQUEST_ID_LEN: usize = 32;
-/// How long the active client has to answer a request.
-pub const RESPOND_SECONDS: u64 = 120;
+/// How long the active client has to answer a request. A request nobody
+/// answered in this time becomes a missed sign-in attempt
+/// ([`MissedAttemptView`]) that the owner's active client is shown.
+pub const RESPOND_SECONDS: u64 = 15 * 60;
 /// How long the active client has to upload its next part: after it agreed
 /// and after every part.
 pub const UPLOAD_SECONDS: u64 = 120;
@@ -65,6 +73,8 @@ pub const SYNC_PART_BYTES: u64 = 256 * 1024;
 pub const REQUESTS_PER_HOUR: u32 = 8;
 /// The longest device-and-host label, such as `iPhone · Safari`.
 pub const CLIENT_LABEL_MAX_BYTES: usize = 80;
+/// The longest coarse place a sign-in came from, such as `Kyiv, UA`.
+pub const CLIENT_PLACE_MAX_BYTES: usize = 80;
 /// A sync digest is SHA-256 in lowercase hex.
 pub const SYNC_DIGEST_LEN: usize = 64;
 
@@ -91,6 +101,15 @@ fn is_lower_hex(value: &str) -> bool {
 #[must_use]
 pub fn is_client_label(value: &str) -> bool {
     value.len() <= CLIENT_LABEL_MAX_BYTES && !value.chars().any(char::is_control)
+}
+
+/// Whether `value` may name where a client signed in from: at most
+/// [`CLIENT_PLACE_MAX_BYTES`] and no control characters. An empty place is
+/// allowed and names nothing. The host derives it from the edge's coarse
+/// location headers; it is shown to the owner, never trusted for anything.
+#[must_use]
+pub fn is_client_place(value: &str) -> bool {
+    value.len() <= CLIENT_PLACE_MAX_BYTES && !value.chars().any(char::is_control)
 }
 
 /// One of the per-request paths, such as [`APPROVE_PATH`], for the request
@@ -485,6 +504,9 @@ pub struct ActivationRequestView {
     pub from_label: String,
     /// The asking client, by device and host.
     pub to_label: String,
+    /// Where the asking client signed in from, coarse, when the host knew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_place: Option<String>,
     /// When it was made, in Unix seconds.
     pub created_at: u64,
     /// When the current step runs out, in Unix seconds. Absent once final.
@@ -534,6 +556,29 @@ pub struct ActivationState {
     /// device; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked: Option<ParkedView>,
+    /// The latest sign-in attempt from another client that nobody answered
+    /// within [`RESPOND_SECONDS`]. Only for the active client; it stays
+    /// until the owner dismisses it ([`MISSED_DISMISS_PATH`]) or changes the
+    /// password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_attempt: Option<MissedAttemptView>,
+}
+
+/// A sign-in attempt from another client that the active client did not
+/// answer in time. A client shows "a sign-in attempt from {label}, {place}
+/// was noticed", with "it was me" ([`MISSED_DISMISS_PATH`]) and "not you?",
+/// which leads to the identity service's password change.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MissedAttemptView {
+    /// The request it was; to dismiss it with.
+    pub id: String,
+    /// The client that tried, by device and host.
+    pub label: String,
+    /// Where it signed in from, coarse, when the host knew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// When it tried, in Unix seconds.
+    pub attempted_at: u64,
 }
 
 /// Parked data waiting for the active client.

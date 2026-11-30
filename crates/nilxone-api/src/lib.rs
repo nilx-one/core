@@ -66,6 +66,7 @@ pub mod bot_speech;
 pub mod error;
 pub mod finds;
 pub mod market;
+pub mod security_events;
 pub mod telegram_gateway;
 pub mod value;
 pub mod wallet;

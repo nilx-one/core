@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS product_sessions (
     expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
     active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
     client_label TEXT NOT NULL DEFAULT '',
+    -- Where the client signed in from, coarse (`Kyiv, UA`), as the host read
+    -- it from its edge. Shown to the owner's other clients; trusted for nothing.
+    client_place TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS product_sessions_by_owner ON product_sessions (issuer, subject);

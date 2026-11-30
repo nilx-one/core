@@ -16,7 +16,9 @@ use sqlx::{
 
 use crate::{
     PubDress,
-    aiaiaiai_sign_in::{Callback, SignInError, SignInFailure, SignInFlow, Started, VerifiedSignIn},
+    aiaiaiai_sign_in::{
+        Callback, SecurityEvent, SignInError, SignInFailure, SignInFlow, Started, VerifiedSignIn,
+    },
 };
 
 mod activation;
@@ -107,6 +109,27 @@ pub struct ChatBondAvaia {
     pub location_e7: Option<(i32, i32)>,
 }
 
+/// Why a security event delivery did nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SecurityEventError {
+    /// The token does not verify; a retry cannot help.
+    #[error("the security event does not verify")]
+    Invalid,
+    /// The issuer's keys or the store did not answer; the issuer retries.
+    #[error("the security event could not be applied now")]
+    Unavailable,
+}
+
+impl SecurityEventError {
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::Invalid => 400,
+            Self::Unavailable => 503,
+        }
+    }
+}
+
 pub struct PublicInfoSignedIn {
     pub owner: AuthenticatedProfile,
     pub return_path: String,
@@ -151,7 +174,9 @@ impl PublicInfoRepository {
             .execute(&pool)
             .await?;
         add_request_data_kind(&pool).await?;
+        add_sign_in_places(&pool).await?;
         cancel_stateless_requests(&pool).await?;
+        widen_bot_notifications(&pool).await?;
         sqlx::raw_sql(include_str!("../public_info_notifications.sql"))
             .execute(&pool)
             .await?;
@@ -375,30 +400,45 @@ impl PublicInfoRepository {
     /// (`docs/client-activation.md`). Signing in never takes activity away.
     ///
     /// `client_label` names the device and host to the owner's other
-    /// clients, such as `iPhone · Safari`. `supersede_token_hash` is the
-    /// session this same browser presented: it is closed in the same
-    /// transaction and before the check, so signing in again on the active
-    /// client keeps it active.
+    /// clients, such as `iPhone · Safari`, and `client_place` where it signed
+    /// in from, coarse, such as `Kyiv, UA` (empty when the host does not
+    /// know). `supersede_token_hash` is the session this same browser
+    /// presented: it is closed in the same transaction and before the check,
+    /// so signing in again on the active client keeps it active.
+    ///
+    /// A session that opens inactive asks the active client at once, in the
+    /// same transaction: the active client is told of the attempt and has
+    /// `RESPOND_SECONDS` to answer (`docs/client-activation.md`). The hourly
+    /// request limit never refuses the sign-in itself.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_session(
         &self,
         owner: &AuthenticatedProfile,
         token_hash: &str,
         client_label: &str,
+        client_place: &str,
         supersede_token_hash: Option<&str>,
         now: u64,
         expires_at: u64,
     ) -> Result<bool, PublicInfoError> {
         let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
         let expires_at = i64::try_from(expires_at).map_err(|_| PublicInfoError::InvalidSession)?;
-        if expires_at <= now || !nilxone_api::activation::is_client_label(client_label) {
+        if expires_at <= now
+            || !nilxone_api::activation::is_client_label(client_label)
+            || !nilxone_api::activation::is_client_place(client_place)
+        {
             return Err(PublicInfoError::InvalidSession);
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let active = open_session_in(
             &mut transaction,
             owner,
-            token_hash,
-            client_label,
+            &NewSession {
+                token_hash,
+                client_label,
+                client_place,
+                asks: true,
+            },
             supersede_token_hash,
             now,
             expires_at,
@@ -458,6 +498,61 @@ impl PublicInfoRepository {
         Ok(())
     }
 
+    /// Applies a verified security event once per `jti`, in one transaction.
+    /// A password change ends every session of the person, the Telegram
+    /// chat's included, and forgets their missed sign-in attempts; the next
+    /// sign-in is the active client. Answers whether it acted (false for an
+    /// event applied before).
+    pub async fn apply_security_event(
+        &self,
+        event: &SecurityEvent,
+        now: u64,
+    ) -> Result<bool, PublicInfoError> {
+        let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
+        let max_age =
+            i64::try_from(nilxone_api::security_events::MAX_AGE_SECONDS).unwrap_or(i64::MAX);
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM ais_security_events WHERE received_at < ?")
+            .bind(now.saturating_sub(max_age.saturating_mul(2)))
+            .execute(&mut *transaction)
+            .await?;
+        let fresh = sqlx::query(
+            "INSERT INTO ais_security_events (jti, received_at) VALUES (?, ?) \
+             ON CONFLICT (jti) DO NOTHING",
+        )
+        .bind(&event.jti)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            == 1;
+        if fresh {
+            match event.kind {
+                nilxone_api::security_events::SecurityEventKind::PasswordChanged => {
+                    let sessions: Vec<String> = sqlx::query_scalar(
+                        "SELECT token_hash FROM product_sessions WHERE issuer = ? AND subject = ?",
+                    )
+                    .bind(&event.issuer)
+                    .bind(&event.subject)
+                    .fetch_all(&mut *transaction)
+                    .await?;
+                    for token_hash in &sessions {
+                        activation::end_session(&mut transaction, token_hash, None, now).await?;
+                    }
+                    sqlx::query(
+                        "DELETE FROM product_missed_sign_ins WHERE issuer = ? AND subject = ?",
+                    )
+                    .bind(&event.issuer)
+                    .bind(&event.subject)
+                    .execute(&mut *transaction)
+                    .await?;
+                }
+            }
+        }
+        transaction.commit().await?;
+        Ok(fresh)
+    }
+
     // This function is deliberately private. The service calls it only with
     // the result of SignInFlow's callback verification for client 0x1.
     async fn attach(
@@ -493,17 +588,27 @@ impl PublicInfoRepository {
     }
 }
 
+/// The session [`open_session_in`] opens.
+struct NewSession<'a> {
+    token_hash: &'a str,
+    client_label: &'a str,
+    client_place: &'a str,
+    /// Whether opening inactive asks the active client at once. The
+    /// Telegram chat does not (`telegram_login`).
+    asks: bool,
+}
+
 /// The body of [`PublicInfoRepository::open_session`], inside the caller's
 /// `BEGIN IMMEDIATE` transaction, so another write can commit with it.
 async fn open_session_in(
     transaction: &mut sqlx::SqliteConnection,
     owner: &AuthenticatedProfile,
-    token_hash: &str,
-    client_label: &str,
+    new: &NewSession<'_>,
     supersede_token_hash: Option<&str>,
     now: i64,
     expires_at: i64,
 ) -> Result<bool, PublicInfoError> {
+    let token_hash = new.token_hash;
     sqlx::query(
         "DELETE FROM product_sessions WHERE issuer = ? AND subject = ? AND expires_at <= ?",
     )
@@ -535,15 +640,17 @@ async fn open_session_in(
     // opened for a binding that no longer exists.
     let opened = sqlx::query(
         "INSERT INTO product_sessions \
-         (token_hash, issuer, subject, profile_id, created_at, expires_at, active, client_label) \
-         SELECT ?, issuer, subject, profile_id, ?, ?, ?, ? FROM public_profiles \
+         (token_hash, issuer, subject, profile_id, created_at, expires_at, active, client_label, \
+          client_place) \
+         SELECT ?, issuer, subject, profile_id, ?, ?, ?, ?, ? FROM public_profiles \
          WHERE issuer = ? AND subject = ? AND profile_id = ?",
     )
     .bind(token_hash)
     .bind(now)
     .bind(expires_at)
     .bind(active)
-    .bind(client_label)
+    .bind(new.client_label)
+    .bind(new.client_place)
     .bind(&owner.issuer)
     .bind(&owner.subject)
     .bind(&owner.profile.profile_id)
@@ -562,6 +669,8 @@ async fn open_session_in(
     }
     if active {
         activation::advance_epoch(transaction, &owner.issuer, &owner.subject).await?;
+    } else if new.asks {
+        activation::ask_on_sign_in(transaction, token_hash, now).await?;
     }
     Ok(active)
 }
@@ -619,6 +728,67 @@ async fn add_request_data_kind(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     migration.commit().await?;
     Ok(())
+}
+
+/// Brings a store created before sign-ins carried a place up to the current
+/// shape: every earlier session and request names no place.
+async fn add_sign_in_places(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut migration = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for (table, column) in [
+        ("product_sessions", "client_place"),
+        ("product_activation_requests", "requester_place"),
+    ] {
+        let present = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&mut *migration)
+        .await?;
+        if !present {
+            sqlx::query(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+            ))
+            .execute(&mut *migration)
+            .await?;
+        }
+    }
+    migration.commit().await
+}
+
+/// Rebuilds a notification queue created before missed sign-in attempts and
+/// places, whose kind check would refuse them. SQLite cannot widen a check
+/// in place; the rows move across unchanged, in one transaction.
+async fn widen_bot_notifications(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut migration = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let narrow = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' \
+         AND name = 'bot_notifications' AND sql NOT LIKE '%sign_in_attempt_missed%')",
+    )
+    .fetch_one(&mut *migration)
+    .await?;
+    if narrow {
+        sqlx::raw_sql(
+            "DROP INDEX IF EXISTS bot_notifications_by_owner; \
+             DROP INDEX IF EXISTS bot_notifications_by_age; \
+             ALTER TABLE bot_notifications RENAME TO bot_notifications_narrow;",
+        )
+        .execute(&mut *migration)
+        .await?;
+        sqlx::raw_sql(include_str!("../public_info_notifications.sql"))
+            .execute(&mut *migration)
+            .await?;
+        sqlx::raw_sql(
+            "INSERT INTO bot_notifications \
+             (id, issuer, subject, kind, rarity, label, request_id, dedupe, created_at) \
+             SELECT id, issuer, subject, kind, rarity, label, request_id, dedupe, created_at \
+             FROM bot_notifications_narrow; \
+             DROP TABLE bot_notifications_narrow;",
+        )
+        .execute(&mut *migration)
+        .await?;
+    }
+    migration.commit().await
 }
 
 /// Brings a store created before sessions were active or inactive up to the
@@ -714,6 +884,30 @@ impl PublicInfoService {
 
     pub fn start(&self, return_path: Option<&str>, now: u64) -> Result<Started, SignInError> {
         self.flow.start(return_path, now)
+    }
+
+    /// The body of a delivery to `nilxone_api::security_events::EVENTS_PATH`:
+    /// verifies the token against the issuer's keys and applies it once.
+    /// The host answers `202` for `Ok`, and the error's
+    /// [`SecurityEventError::http_status`] otherwise.
+    pub async fn receive_security_event(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> Result<(), SecurityEventError> {
+        let event = self
+            .flow
+            .verify_security_event(token.trim(), now)
+            .await
+            .map_err(|error| match error {
+                SignInError::Unavailable => SecurityEventError::Unavailable,
+                _ => SecurityEventError::Invalid,
+            })?;
+        self.repository
+            .apply_security_event(&event, now)
+            .await
+            .map_err(|_| SecurityEventError::Unavailable)?;
+        Ok(())
     }
 
     pub async fn finish(

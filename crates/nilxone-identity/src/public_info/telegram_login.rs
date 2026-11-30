@@ -439,8 +439,12 @@ impl PublicInfoRepository {
         let active = super::open_session_in(
             &mut db,
             &owner,
-            &token_hash,
-            TELEGRAM_CHAT_CLIENT_LABEL,
+            &super::NewSession {
+                token_hash: &token_hash,
+                client_label: TELEGRAM_CHAT_CLIENT_LABEL,
+                client_place: "",
+                asks: false,
+            },
             previous.as_deref(),
             now_sql,
             expires_sql,
@@ -1484,6 +1488,7 @@ mod tests {
                     &web,
                     &"w".repeat(64),
                     "Telegram · Mini App",
+                    "",
                     None,
                     100,
                     1_000
@@ -1576,7 +1581,15 @@ mod tests {
         let web_token = "w".repeat(64);
         assert!(
             repository
-                .open_session(&web, &web_token, "Telegram · Mini App", None, 100, 1_000)
+                .open_session(
+                    &web,
+                    &web_token,
+                    "Telegram · Mini App",
+                    "",
+                    None,
+                    100,
+                    1_000
+                )
                 .await
                 .unwrap()
         );

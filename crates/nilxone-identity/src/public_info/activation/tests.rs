@@ -47,7 +47,7 @@ async fn sign_in(
         .await
         .unwrap();
     repository
-        .open_session(&owner, &token(name), label, None, now, now + ttl)
+        .open_session(&owner, &token(name), label, "", None, now, now + ttl)
         .await
         .unwrap()
 }
@@ -216,19 +216,22 @@ async fn the_first_sign_in_is_active_and_every_later_one_is_not() {
     assert_eq!(active_clients(&repository).await, [telegram.as_str()]);
     assert_eq!(epoch(&repository).await, 1);
 
+    // Each later sign-in asked the active client at once; the newest
+    // attempt is the one it is asked about.
     let active = state(&repository, &telegram, NOW).await;
-    assert_eq!(active.state, ClientState::AuthenticatedActive);
+    assert_eq!(active.state, ClientState::ApprovalRequested);
     assert!(active.active && active.may_act);
     assert_eq!(active.client_label, TELEGRAM);
     assert_eq!(active.active_client_label, None);
-    assert_eq!(active.request, None);
+    let asked = active.request.unwrap();
+    assert_eq!(asked.role, ActivationRole::Approver);
+    assert_eq!(asked.to_label, "iPad · Discord");
 
     let inactive = state(&repository, &browser, NOW).await;
-    assert_eq!(inactive.state, ClientState::ActiveElsewhere);
+    assert_eq!(inactive.state, ClientState::ActivationSuperseded);
     assert!(!inactive.active && !inactive.may_act);
     assert_eq!(inactive.client_label, BROWSER);
     assert_eq!(inactive.active_client_label.as_deref(), Some(TELEGRAM));
-    assert_eq!(inactive.request, None);
 
     assert!(can_write(&repository, &telegram, NOW).await);
     assert!(!can_write(&repository, &browser, NOW).await);
@@ -1060,9 +1063,10 @@ async fn a_request_exists_only_for_its_two_clients() {
     assert_eq!(status_of(&repository, &id).await, "syncing");
     assert_eq!(stored_parts(&repository).await, 1);
     assert_eq!(active_clients(&repository).await.len(), 2);
+    // The tablet's own attempt at sign-in was superseded by the browser's.
     let other = state(&repository, &tablet, now).await;
-    assert_eq!(other.state, ClientState::ActiveElsewhere);
-    assert_eq!(other.request, None);
+    assert_eq!(other.state, ClientState::ActivationSuperseded);
+    assert_ne!(other.request.map(|request| request.id), Some(id));
 }
 
 #[tokio::test]
@@ -1304,6 +1308,7 @@ async fn signing_in_again_on_the_same_client_keeps_its_place() {
                     owner,
                     &token(name),
                     label,
+                    "",
                     previous.as_deref(),
                     NOW + 1,
                     NOW + DAY,
@@ -1344,6 +1349,7 @@ async fn signing_in_again_on_the_same_client_keeps_its_place() {
                 &owner,
                 &token("bad"),
                 "iPhone\nSafari",
+                "",
                 None,
                 NOW,
                 NOW + DAY
@@ -1461,8 +1467,45 @@ async fn a_store_from_before_activation_keeps_every_session_and_one_active() {
 
 /// Signs `name` in as the owner's Telegram chat: a client that keeps no
 /// device state.
+/// Signs a Telegram chat in as the login host does: it never asks the
+/// active client by itself.
+async fn sign_in_chat(
+    repository: &PublicInfoRepository,
+    subject: &str,
+    name: &str,
+    now: u64,
+) -> bool {
+    let owner = repository
+        .attach(&VerifiedSignIn {
+            issuer: ISSUER.to_owned(),
+            subject: subject.to_owned(),
+            pub_dress: None,
+            auth_time: NOW,
+        })
+        .await
+        .unwrap();
+    let mut transaction = repository.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let active = super::super::open_session_in(
+        &mut transaction,
+        &owner,
+        &super::super::NewSession {
+            token_hash: &token(name),
+            client_label: "Telegram · Chat",
+            client_place: "",
+            asks: false,
+        },
+        None,
+        now as i64,
+        (now + DAY) as i64,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    active
+}
+
 async fn chat(repository: &PublicInfoRepository, name: &str, now: u64) -> bool {
-    let active = sign_in(repository, "bond", name, "Telegram · Chat", now, DAY).await;
+    let active = sign_in_chat(repository, "bond", name, now).await;
     sqlx::query(
         "INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash) \
          VALUES ('bot', 42, ?)",
@@ -1715,7 +1758,7 @@ async fn a_device_takes_activity_back_from_the_chat_and_applies_what_was_parked(
 
 /// Signs `name` in for `subject` as its Telegram chat (`actor`).
 async fn chat_of(repository: &PublicInfoRepository, subject: &str, name: &str, actor: i64) -> bool {
-    let active = sign_in(repository, subject, name, "Telegram · Chat", NOW, DAY).await;
+    let active = sign_in_chat(repository, subject, name, NOW).await;
     sqlx::query(
         "INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash) \
          VALUES ('bot', ?, ?)",
@@ -1840,4 +1883,205 @@ async fn an_upgrade_cancels_open_requests_from_the_chat_and_keeps_everything_els
             token("d-chat")
         ]
     );
+}
+
+async fn sign_in_from(
+    repository: &PublicInfoRepository,
+    name: &str,
+    label: &str,
+    place: &str,
+    now: u64,
+) -> bool {
+    let owner = repository
+        .attach(&VerifiedSignIn {
+            issuer: ISSUER.to_owned(),
+            subject: "bond".to_owned(),
+            pub_dress: None,
+            auth_time: NOW,
+        })
+        .await
+        .unwrap();
+    repository
+        .open_session(&owner, &token(name), label, place, None, now, now + DAY)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unanswered_sign_in_is_shown_to_the_active_client_until_dismissed() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "mac", BROWSER, NOW, DAY).await);
+    let mac = token("mac");
+    // Signing in elsewhere asks the active client at once, with the place.
+    assert!(!sign_in_from(&repository, "phone", "Android · Chrome", "Lviv, UA", NOW).await);
+    let phone = token("phone");
+    let asking = state(&repository, &phone, NOW).await;
+    assert_eq!(asking.state, ClientState::ActivationPending);
+    let shown = state(&repository, &mac, NOW + 1).await;
+    assert_eq!(shown.state, ClientState::ApprovalRequested);
+    let request = shown.request.unwrap();
+    assert_eq!(request.to_label, "Android · Chrome");
+    assert_eq!(request.to_place.as_deref(), Some("Lviv, UA"));
+    assert_eq!(request.deadline, Some(NOW + RESPOND_SECONDS));
+    assert_eq!(RESPOND_SECONDS, 15 * 60);
+    assert_eq!(shown.missed_attempt, None);
+
+    // Fifteen minutes and nobody answered: the next look shows the attempt.
+    let later = NOW + RESPOND_SECONDS;
+    let shown = state(&repository, &mac, later).await;
+    assert_eq!(shown.state, ClientState::AuthenticatedActive);
+    let missed = shown.missed_attempt.unwrap();
+    assert_eq!(missed.id, request.id);
+    assert_eq!(missed.label, "Android · Chrome");
+    assert_eq!(missed.place.as_deref(), Some("Lviv, UA"));
+    assert_eq!(missed.attempted_at, NOW);
+    assert_eq!(
+        state(&repository, &phone, later).await.state,
+        ClientState::ActivationExpired
+    );
+    // Only the active client is told.
+    assert_eq!(state(&repository, &phone, later).await.missed_attempt, None);
+    // It stays, also after the active client signs in again.
+    assert!(
+        state(&repository, &mac, later + 60)
+            .await
+            .missed_attempt
+            .is_some()
+    );
+
+    // "It was me": gone, and again only answers the state.
+    let dismissed = repository
+        .dismiss_missed_attempt(&mac, &missed.id, later + 61)
+        .await
+        .unwrap();
+    assert_eq!(dismissed.missed_attempt, None);
+    assert!(
+        repository
+            .dismiss_missed_attempt(&mac, &missed.id, later + 62)
+            .await
+            .unwrap()
+            .missed_attempt
+            .is_none()
+    );
+    assert_eq!(
+        refused(
+            repository
+                .dismiss_missed_attempt(&mac, "not-an-id", later + 62)
+                .await
+        ),
+        ActivationRefusal::RequestNotFound
+    );
+}
+
+#[tokio::test]
+async fn an_answered_or_withdrawn_sign_in_is_not_a_missed_attempt() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "mac", BROWSER, NOW, DAY).await);
+    let mac = token("mac");
+    assert!(!sign_in_from(&repository, "phone", "Android · Chrome", "", NOW).await);
+    let id = state(&repository, &mac, NOW).await.request.unwrap().id;
+    let declined = repository
+        .decline_activation(&mac, &id, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(declined.missed_attempt, None);
+    // The asking client signs out before anyone answered.
+    assert!(!sign_in_from(&repository, "tablet", "iPad · Safari", "", NOW + 2).await);
+    repository
+        .close_session(&token("tablet"), NOW + 3)
+        .await
+        .unwrap();
+    let later = state(&repository, &mac, NOW + 2 * RESPOND_SECONDS).await;
+    assert_eq!(later.missed_attempt, None);
+    assert_eq!(later.request, None);
+}
+
+#[tokio::test]
+async fn a_chat_that_is_active_hears_the_attempt_and_that_nobody_answered() {
+    use nilxone_api::bot_notifications::NotificationKind;
+    let repository = repository().await;
+    assert!(chat(&repository, "chat", NOW).await);
+    assert!(!sign_in_from(&repository, "mac", BROWSER, "Kyiv, UA", NOW + 1).await);
+    let pulled = repository
+        .pull_bot_notifications("bot", 10, NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].kind, NotificationKind::ActivationRequested);
+    assert_eq!(pulled[0].label.as_deref(), Some(BROWSER));
+    assert_eq!(pulled[0].place.as_deref(), Some("Kyiv, UA"));
+    let id = pulled[0].request_id.clone().unwrap();
+    repository
+        .acknowledge_bot_notifications("bot", &[pulled[0].id])
+        .await
+        .unwrap();
+    // The bot's pull is the read that finds the request ran out.
+    let pulled = repository
+        .pull_bot_notifications("bot", 10, NOW + 1 + RESPOND_SECONDS)
+        .await
+        .unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].kind, NotificationKind::SignInAttemptMissed);
+    assert_eq!(pulled[0].label.as_deref(), Some(BROWSER));
+    assert_eq!(pulled[0].place.as_deref(), Some("Kyiv, UA"));
+    assert_eq!(pulled[0].request_id.as_deref(), Some(id.as_str()));
+    // A chat keeps no missed-attempt row: the bot told it.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM product_missed_sign_ins")
+        .fetch_one(&repository.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn a_password_change_ends_every_session_once() {
+    use crate::aiaiaiai_sign_in::SecurityEvent;
+    use nilxone_api::security_events::SecurityEventKind;
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "mac", BROWSER, NOW, DAY).await);
+    assert!(!sign_in_from(&repository, "phone", "Android · Chrome", "", NOW).await);
+    assert!(sign_in(&repository, "other", "stranger", "Pixel · Chrome", NOW, DAY).await);
+    let later = NOW + RESPOND_SECONDS;
+    assert!(
+        state(&repository, &token("mac"), later)
+            .await
+            .missed_attempt
+            .is_some()
+    );
+    let event = SecurityEvent {
+        issuer: ISSUER.into(),
+        subject: "bond".into(),
+        jti: "evt-1".into(),
+        kind: SecurityEventKind::PasswordChanged,
+        issued_at: later,
+    };
+    assert!(
+        repository
+            .apply_security_event(&event, later + 1)
+            .await
+            .unwrap()
+    );
+    for name in ["mac", "phone"] {
+        assert_eq!(
+            refused(repository.activation_state(&token(name), later + 1).await),
+            ActivationRefusal::AuthenticationRequired
+        );
+    }
+    // Another person's session stays.
+    assert!(
+        state(&repository, &token("stranger"), later + 1)
+            .await
+            .active
+    );
+    // A redelivery acts once: a session opened since stays.
+    assert!(sign_in(&repository, "bond", "mac", BROWSER, later + 2, DAY).await);
+    assert!(
+        !repository
+            .apply_security_event(&event, later + 3)
+            .await
+            .unwrap()
+    );
+    let fresh = state(&repository, &token("mac"), later + 3).await;
+    assert!(fresh.active);
+    assert_eq!(fresh.missed_attempt, None);
 }

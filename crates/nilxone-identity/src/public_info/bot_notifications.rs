@@ -23,6 +23,8 @@ pub struct NewBotNotification {
     pub rarity: Option<NotificationRarity>,
     /// At most [`LABEL_MAX_BYTES`]; a longer one is cut at a char boundary.
     pub label: Option<String>,
+    /// Where a client that asks signed in from; bounded as `label`.
+    pub place: Option<String>,
     pub request_id: Option<String>,
     /// One row per event: the request, attestation, orb or landmark id.
     pub dedupe: String,
@@ -71,8 +73,8 @@ pub(super) async fn enqueue_in(
     }
     sqlx::query(
         "INSERT INTO bot_notifications \
-         (issuer, subject, kind, rarity, label, request_id, dedupe, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         (issuer, subject, kind, rarity, label, place, request_id, dedupe, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (issuer, subject, kind, dedupe) DO NOTHING",
     )
     .bind(issuer)
@@ -80,6 +82,7 @@ pub(super) async fn enqueue_in(
     .bind(notification.kind.as_str())
     .bind(notification.rarity.map(NotificationRarity::as_str))
     .bind(bounded(notification.label.as_deref()))
+    .bind(bounded(notification.place.as_deref()))
     .bind(notification.request_id.as_deref())
     .bind(&notification.dedupe)
     .bind(now)
@@ -116,12 +119,18 @@ impl PublicInfoRepository {
     ) -> Result<Vec<BotNotification>, PublicInfoError> {
         let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
         let limit = i64::try_from(limit.clamp(1, MAX_BATCH)).unwrap_or(1);
+        // A request a chat left unanswered becomes due here: this read is
+        // what tells the bot of the missed attempt.
+        let mut settling = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::activation::settle_chat_requests(&mut settling, now).await?;
+        settling.commit().await?;
         sqlx::query("DELETE FROM bot_notifications WHERE created_at <= ?")
             .bind(now.saturating_sub(NOTIFICATION_TTL_SECONDS))
             .execute(&self.pool)
             .await?;
         let rows = sqlx::query(
-            "SELECT n.id, c.actor_id, n.kind, n.rarity, n.label, n.request_id, n.created_at \
+            "SELECT n.id, c.actor_id, n.kind, n.rarity, n.label, n.place, n.request_id, \
+                    n.created_at \
              FROM bot_notifications n \
              JOIN product_sessions s ON s.issuer = n.issuer AND s.subject = n.subject \
              JOIN telegram_chat_sessions c ON c.token_hash = s.token_hash \
@@ -150,6 +159,7 @@ impl PublicInfoRepository {
                         })
                         .transpose()?,
                     label: row.try_get("label")?,
+                    place: row.try_get("place")?,
                     request_id: row.try_get("request_id")?,
                     created_at: unsigned(row.try_get("created_at")?)?,
                 })

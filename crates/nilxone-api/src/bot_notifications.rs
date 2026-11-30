@@ -27,6 +27,11 @@ pub enum NotificationKind {
     /// A device asks to take over from the chat, the active client. The bot
     /// shows approve and decline (`bot_login::CHAT_ACTIVATION_ANSWER_PATH`).
     ActivationRequested,
+    /// A device tried to sign in while the chat was the active client, and
+    /// nobody answered within `activation::RESPOND_SECONDS`. The bot shows
+    /// the same text as for the request, with "it was me" and "not you?",
+    /// which leads to the identity service's password change.
+    SignInAttemptMissed,
     /// The Bond picked up a find of a notable rarity.
     Find,
     /// The Bond picked up an experience orb of a notable rarity.
@@ -37,8 +42,9 @@ pub enum NotificationKind {
 
 impl NotificationKind {
     /// Every kind, in a stable order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ActivationRequested,
+        Self::SignInAttemptMissed,
         Self::Find,
         Self::Orb,
         Self::Landmark,
@@ -49,6 +55,7 @@ impl NotificationKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ActivationRequested => "activation_requested",
+            Self::SignInAttemptMissed => "sign_in_attempt_missed",
             Self::Find => "find",
             Self::Orb => "orb",
             Self::Landmark => "landmark",
@@ -132,6 +139,10 @@ pub struct BotNotification {
     /// For a request, the client that asks; for a pick-up, the object's
     /// display name if the back-end has one. At most [`LABEL_MAX_BYTES`].
     pub label: Option<String>,
+    /// For a request or a missed attempt, where the client that asks signed
+    /// in from, coarse, when the host knew. At most [`LABEL_MAX_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     /// For a request, its id, to answer it with.
     pub request_id: Option<String>,
     /// When it happened, in Unix seconds.
