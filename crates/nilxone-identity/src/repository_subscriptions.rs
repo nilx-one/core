@@ -433,7 +433,6 @@ impl IdentityRepository {
         if !valid_order_id
             || core_term != Some(order.term_months)
             || !order.authorization.well_formed()
-            || order.recipient_pub_dress != owner.as_str()
         {
             return Ok(SpecialSeedsOutcome::InvalidTerms);
         }
@@ -460,8 +459,8 @@ impl IdentityRepository {
         .fetch_optional(&mut *transaction)
         .await?;
         if let Some(prior) = prior {
-            let identical =
-                prior.try_get::<String, _>("owner_pub_dress")? == owner.as_str()
+            let identical = order.recipient_pub_dress == owner.as_str()
+                && prior.try_get::<String, _>("owner_pub_dress")? == owner.as_str()
                 && prior.try_get::<String, _>("sku")? == order.sku
                 && prior.try_get::<i64, _>("price_id")? == price_id
                 && prior.try_get::<i64, _>("amount_minor")? == amount;
@@ -470,6 +469,10 @@ impl IdentityRepository {
             } else {
                 SpecialSeedsOutcome::ConflictingReplay
             });
+        }
+
+        if order.recipient_pub_dress != owner.as_str() {
+            return Ok(SpecialSeedsOutcome::InvalidTerms);
         }
 
         // Existing committed receipts can be confirmed after a device handoff.
@@ -1575,7 +1578,7 @@ mod special_seeds_tests {
             "attributes": {
                 "sku": "0x1_special_1m", "issuer": "0x1", "denomination": "seeds",
                 "price_id": 42, "amount_minor": 640, "status": "processing",
-                "recipient_subject": "", "link_provider": "telegram",
+                "recipient_subject": owner.as_str(), "link_provider": "telegram",
                 "link_provider_user_id": "123456789", "created_at": "2026-11-19T00:00:00Z",
                 "term": {"months": 1, "policy": "calendar_months_utc"}
             }
@@ -1623,6 +1626,11 @@ mod special_seeds_tests {
         assert_eq!(
             settle(&repository, &authority, &permit, &order, NOW_MS).await.unwrap(),
             SpecialSeedsOutcome::AlreadyGranted
+        );
+        order.attributes.recipient_subject = "0x1other".to_owned();
+        assert_eq!(
+            settle(&repository, &authority, &permit, &order, NOW_MS).await.unwrap(),
+            SpecialSeedsOutcome::ConflictingReplay
         );
         assert_eq!(repository.read_seeds_balance(&owner).await.unwrap(), 360);
     }

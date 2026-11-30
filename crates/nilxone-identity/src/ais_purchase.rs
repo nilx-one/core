@@ -310,7 +310,7 @@ pub(crate) async fn settle_claims(
         issuer: market.issuer.clone(),
         denomination: market.denomination.clone(),
         status: market.status.clone(),
-        recipient_pub_dress: owner.as_str().to_owned(),
+        recipient_pub_dress: market.recipient_subject.clone(),
         sku: claims.sku.clone(),
         price_id: claims.price_id,
         amount_minor: claims.amount_minor,

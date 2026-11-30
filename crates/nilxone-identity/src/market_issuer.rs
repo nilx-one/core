@@ -1257,6 +1257,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ais_order_for_a_different_recipient_is_refused_unpaid() {
+        let fixture = fixture(1000).await;
+        let buyer = ais_buyer(&fixture).await;
+        telegram_order(&fixture);
+        fixture
+            .market
+            .orders
+            .lock()
+            .unwrap()
+            .get_mut("order-0001")
+            .unwrap()
+            .attributes
+            .recipient_subject = "0x1other".to_owned();
+        let permit = permit(&buyer, NOW_MS, 7, &buyer.subject);
+
+        let outcome = worker(&fixture, NOW_MS)
+            .settle_with_authority(&authority(&buyer), &permit)
+            .await
+            .expect("settlement");
+
+        assert_eq!(outcome, Settlement::Rejected(rejection::INVALID_TERMS));
+        assert_eq!(fixture.market.status("order-0001"), "rejected");
+        assert_eq!(balance(&fixture).await, 1000);
+        let clock = fixture
+            .repository
+            .read_subscription_clock(&fixture.owner, NOW_MS)
+            .await
+            .expect("clock");
+        assert_eq!(clock.special_remaining_ms.get(), 0);
+        assert!(fixture.market.confirmations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_ais_permit_that_does_not_match_the_order_or_buyer_is_refused_unpaid() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let fixture = fixture(1000).await;
