@@ -46,6 +46,9 @@ The [xPing flyover](docs/xping-flyover.md), started by Agreed in the Exclusive o
 
 Forcing a flight spends the [xPing engine](docs/xping-engine.md)'s energy, which can break it. Which point it flies to is the [courier destination](docs/courier-destination.md) selector: the nearest of the BusinessPoints the host offers, by stable point id; it owns no tier, flight time or arrival.
 
+The [activity-zone catalog](docs/activity-zones.md) groups fine-grained H3
+cells around named places and resolves simulated Avaia positions locally.
+
 ## Error reporting
 
 Core-owned failures (registration handles, Avaia address and drive, and BondChain contract errors) project to canonical `errors.v1` event JSON through `nilxone_contracts::errors_v1_event`. Core owns the taxonomy and the `error_id` mapping; the host supplies the `event_id` (a fresh UUID per occurrence) and the RFC 3339 `observed_at`, then forwards the bytes to its 4x-errors reporter. Core performs no I/O and generates no identifiers or timestamps.

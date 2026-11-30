@@ -7,6 +7,20 @@
 //! They do not create identity, authority, a Bond, a `BondChain`, reciprocity, or
 //! any product state.
 
+/// Returns the authored activity-zone catalog as JSON.
+#[must_use]
+#[uniffi::export]
+pub fn activity_zones() -> String {
+    nilxone_procedural_map::activity_zones::catalog_json()
+}
+
+/// Resolves longitude and latitude in the simulated world to a cell and zone.
+#[must_use]
+#[uniffi::export]
+pub fn activity_zone_at(longitude: f64, latitude: f64) -> String {
+    nilxone_procedural_map::activity_zones::locate_json(longitude, latitude)
+}
+
 fn label_wire(result: Result<String, nilxone_contracts::PubDressLabelError>) -> String {
     match result {
         Ok(label) => format!("label:{label}"),
