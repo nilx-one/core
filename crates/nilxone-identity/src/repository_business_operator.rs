@@ -52,6 +52,35 @@ pub enum OperatorMembershipOutcome {
 }
 
 impl IdentityRepository {
+    /// Proves that the product's Telegram bot has a live session for this Bond
+    /// and sender, without disclosing the account or any session material.
+    pub async fn operator_verify_telegram_recipient(
+        &self,
+        owner: &PubDress,
+        bot_id: i64,
+        actor_id: i64,
+        now: i64,
+    ) -> Result<bool, RepositoryError> {
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM telegram_chat_sessions t
+                JOIN product_sessions s ON s.token_hash = t.token_hash
+                JOIN public_profiles p ON p.profile_id = s.profile_id
+                    AND p.issuer = s.issuer AND p.subject = s.subject
+                WHERE t.workload_subject = ? AND t.actor_id = ?
+                    AND p.issuer = 'https://auth.aiaiaiai.org' AND p.pub_dress = ?
+                    AND s.expires_at > ?
+            )",
+        )
+        .bind(format!("telegram-bot:{bot_id}"))
+        .bind(actor_id)
+        .bind(owner.as_str())
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(matches)
+    }
+
     /// Opens an existing operator-selected database WITHOUT initialization,
     /// backfills, schema migration, reserved-prefix grants or WAL-mode changes.
     /// Authorization and selection of the production volume belong to infra.
@@ -211,6 +240,44 @@ impl IdentityRepository {
 #[cfg(test)]
 mod business_operator_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn telegram_recipient_requires_a_live_ais_session_for_the_bond_and_bot() {
+        let repo = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../public_info_schema.sql"))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO public_profiles (issuer, subject, profile_id, pub_dress, last_auth_time)
+             VALUES ('https://auth.aiaiaiai.org', 'subject', 'profile', '0x0sky', 1);
+             INSERT INTO product_sessions (token_hash, issuer, subject, profile_id, created_at, expires_at)
+             VALUES ('0123456789abcdef0123456789abcdef', 'https://auth.aiaiaiai.org', 'subject', 'profile', 1, 10);
+             INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash)
+             VALUES ('telegram-bot:123', 42, '0123456789abcdef0123456789abcdef');",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let owner: PubDress = "0x0sky".parse().unwrap();
+        let other: PubDress = "0x1alice".parse().unwrap();
+        for (owner, bot, actor, now, expected) in [
+            (&owner, 123, 42, 9, true),
+            (&owner, 123, 42, 10, false),
+            (&owner, 123, 43, 9, false),
+            (&owner, 124, 42, 9, false),
+            (&other, 123, 42, 9, false),
+        ] {
+            assert_eq!(
+                repo.operator_verify_telegram_recipient(owner, bot, actor, now)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn lists_people_separately_and_never_claims_existing_business() {
