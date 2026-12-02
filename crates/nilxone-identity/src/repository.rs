@@ -392,6 +392,11 @@ impl IdentityRepository {
         sqlx::raw_sql(include_str!("../migrations/0045_craft_receipts.sql"))
             .execute(&self.pool)
             .await?;
+        let mut address_transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(include_str!("../migrations/0046_ais_special_recipients.sql"))
+            .execute(&mut *address_transaction)
+            .await?;
+        address_transaction.commit().await?;
         Ok(())
     }
 

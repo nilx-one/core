@@ -294,12 +294,6 @@ pub(crate) async fn settle_claims(
     {
         return Ok(SpecialSeedsOutcome::InvalidTerms);
     }
-    let Some(owner) = repository
-        .bond_for_purchase_subject(&claims.iss, &claims.sub)
-        .await?
-    else {
-        return Ok(SpecialSeedsOutcome::AccountUnlinked);
-    };
     let snapshot = IssuerSpecialOrderSnapshot {
         order_id: wallet_order_key(claims),
         authorization: SpendAuthorization::AisTelegram {
@@ -310,13 +304,13 @@ pub(crate) async fn settle_claims(
         issuer: market.issuer.clone(),
         denomination: market.denomination.clone(),
         status: market.status.clone(),
-        recipient_pub_dress: owner.as_str().to_owned(),
+        recipient_pub_dress: market.recipient_subject.clone(),
         sku: claims.sku.clone(),
         price_id: claims.price_id,
         amount_minor: claims.amount_minor,
         term_months: 1,
     };
     repository
-        .settle_special_seeds(&owner, &snapshot, now_ms)
+        .settle_ais_special_order(&snapshot, &market.created_at, now_ms)
         .await
 }
