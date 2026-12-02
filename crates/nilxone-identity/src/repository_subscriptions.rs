@@ -28,6 +28,23 @@ pub struct IssuerSpecialOrderSnapshot {
     pub term_months: u32,
 }
 
+enum SettlementOwner<'a> {
+    Known(&'a PubDress),
+    Ais { market_created_at: &'a str },
+}
+
+async fn record_ais_recipient(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    order: &IssuerSpecialOrderSnapshot,
+) -> Result<(), RepositoryError> {
+    sqlx::query("INSERT INTO ais_special_order_recipients (order_id, pub_dress) VALUES (?, ?)")
+        .bind(&order.order_id)
+        .bind(&order.recipient_pub_dress)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 /// Who authorized a Special seeds order on the buyer's side.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SpendAuthorization {
@@ -375,26 +392,6 @@ impl IdentityRepository {
         u64::try_from(stored).map_err(|_| RepositoryError::CorruptSeedsBalance)
     }
 
-    pub(crate) async fn bond_for_purchase_subject(
-        &self,
-        issuer: &str,
-        subject: &str,
-    ) -> Result<Option<PubDress>, RepositoryError> {
-        let owner = sqlx::query_scalar::<_, String>(
-            "SELECT k.legacy_pub_dress FROM public_profiles p
-             JOIN legacy_bond_bindings b ON b.profile_id = p.profile_id
-             JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
-             WHERE p.issuer = ? AND p.subject = ?",
-        )
-        .bind(issuer)
-        .bind(subject)
-        .fetch_optional(&self.pool)
-        .await?;
-        owner
-            .map(|owner| owner.parse().map_err(|_| RepositoryError::CorruptHumanPubDress))
-            .transpose()
-    }
-
     /// Atomic debit and Special grant for a verified 0xda-market issuer order.
     ///
     /// This is **not** proof that the caller actually authenticated the issuer;
@@ -414,6 +411,25 @@ impl IdentityRepository {
     pub(crate) async fn settle_special_order(
         &self,
         owner: &PubDress,
+        order: &IssuerSpecialOrderSnapshot,
+        now_ms: u64,
+        issue_item: bool,
+    ) -> Result<SpecialSeedsOutcome, RepositoryError> {
+        self.settle_special_order_in_wallet(SettlementOwner::Known(owner), order, now_ms, issue_item).await
+    }
+
+    pub(crate) async fn settle_ais_special_order(
+        &self,
+        order: &IssuerSpecialOrderSnapshot,
+        created_at: &str,
+        now_ms: u64,
+    ) -> Result<SpecialSeedsOutcome, RepositoryError> {
+        self.settle_special_order_in_wallet(SettlementOwner::Ais { market_created_at: created_at }, order, now_ms, false).await
+    }
+
+    async fn settle_special_order_in_wallet(
+        &self,
+        wallet: SettlementOwner<'_>,
         order: &IssuerSpecialOrderSnapshot,
         now_ms: u64,
         issue_item: bool,
@@ -450,20 +466,78 @@ impl IdentityRepository {
         // The SKU fixes the term; the stored duration is what that term came
         // to on the clock at the original grant, so a replay never recomputes it.
         let prior = sqlx::query(
-            "SELECT owner_pub_dress, sku, price_id, amount_minor \
-             FROM bond_seed_subscription_debits WHERE order_id = ?1
-             UNION ALL SELECT owner_pub_dress, sku, price_id, amount_minor
+            "SELECT d.owner_pub_dress, d.sku, d.price_id, d.amount_minor, r.pub_dress AS frozen_recipient
+             FROM bond_seed_subscription_debits d
+             LEFT JOIN ais_special_order_recipients r ON r.order_id = d.order_id
+             WHERE d.order_id = ?1
+             UNION ALL SELECT owner_pub_dress, sku, price_id, amount_minor, NULL
              FROM paid_special_items WHERE order_id = ?1",
         )
         .bind(&order.order_id)
         .fetch_optional(&mut *transaction)
         .await?;
+
+        let resolved_owner;
+        let recipient_matches;
+        let ais = matches!(wallet, SettlementOwner::Ais { .. });
+        let owner = match (&order.authorization, wallet) {
+            (SpendAuthorization::AisTelegram { issuer, ais_subject, .. }, SettlementOwner::Ais { market_created_at }) => {
+                let resolved: Option<(String, bool)> = sqlx::query_as(
+                    "WITH recipients AS (
+                         SELECT subject FROM bond_address_periods
+                         WHERE pub_dress = ?1
+                           AND substr(?2, 11, 1) = 'T'
+                           AND from_ms <= CAST(ROUND(unixepoch(?2, 'subsec') * 1000) AS INTEGER)
+                           AND (until_ms IS NULL OR until_ms > CAST(ROUND(unixepoch(?2, 'subsec') * 1000) AS INTEGER))
+                     )
+                     SELECT k.legacy_pub_dress, (SELECT COUNT(*) FROM recipients) = 1
+                         AND EXISTS (SELECT 1 FROM recipients WHERE subject = s.subject)
+                     FROM public_profiles p
+                     JOIN legacy_bond_bindings b ON b.profile_id = p.profile_id
+                     JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
+                     JOIN identity_subjects s ON s.pub_dress = k.legacy_pub_dress
+                     WHERE p.issuer = ?3 AND p.subject = ?4",
+                )
+                .bind(&order.recipient_pub_dress)
+                .bind(market_created_at)
+                .bind(issuer)
+                .bind(ais_subject)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                let Some((current, matches)) = resolved else {
+                    return Ok(if prior.is_some() {
+                        SpecialSeedsOutcome::ConflictingReplay
+                    } else {
+                        SpecialSeedsOutcome::AccountUnlinked
+                    });
+                };
+                resolved_owner = current.parse().map_err(|_| RepositoryError::CorruptHumanPubDress)?;
+                recipient_matches = matches;
+                &resolved_owner
+            }
+            (SpendAuthorization::AisTelegram { .. }, _) => return Ok(SpecialSeedsOutcome::InvalidTerms),
+            (_, SettlementOwner::Known(owner)) => {
+                recipient_matches = order.recipient_pub_dress == owner.as_str();
+                owner
+            }
+            _ => return Ok(SpecialSeedsOutcome::InvalidTerms),
+        };
+
         if let Some(prior) = prior {
-            let identical = order.recipient_pub_dress == owner.as_str()
+            let frozen: Option<String> = prior.try_get("frozen_recipient")?;
+            let same_recipient = match frozen.as_deref() {
+                Some(frozen) => ais && frozen == order.recipient_pub_dress,
+                None => recipient_matches,
+            };
+            let identical = same_recipient
                 && prior.try_get::<String, _>("owner_pub_dress")? == owner.as_str()
                 && prior.try_get::<String, _>("sku")? == order.sku
                 && prior.try_get::<i64, _>("price_id")? == price_id
                 && prior.try_get::<i64, _>("amount_minor")? == amount;
+            if identical && ais && frozen.is_none() {
+                record_ais_recipient(&mut transaction, order).await?;
+                transaction.commit().await?;
+            }
             return Ok(if identical {
                 SpecialSeedsOutcome::AlreadyGranted
             } else {
@@ -471,7 +545,7 @@ impl IdentityRepository {
             });
         }
 
-        if order.recipient_pub_dress != owner.as_str() {
+        if !recipient_matches {
             return Ok(SpecialSeedsOutcome::InvalidTerms);
         }
 
@@ -628,6 +702,10 @@ impl IdentityRepository {
         .bind(now)
         .execute(&mut *transaction)
         .await?;
+
+        if ais {
+            record_ais_recipient(&mut transaction, order).await?;
+        }
 
         transaction.commit().await?;
         Ok(SpecialSeedsOutcome::Granted)
@@ -1559,6 +1637,7 @@ mod special_seeds_tests {
 
         let (repository, owner, _dir) = attached_product_bond().await;
         let subject = URL_SAFE_NO_PAD.encode([4_u8; 32]);
+        run(&repository, "UPDATE bond_address_periods SET from_ms = 0", &[]).await;
         run(&repository, "DELETE FROM product_sessions", &[]).await;
         run(
             &repository,
@@ -1622,11 +1701,16 @@ mod special_seeds_tests {
             SpecialSeedsOutcome::Granted
         );
         assert_eq!(repository.read_seeds_balance(&owner).await.unwrap(), 360);
+        // An older wallet receipt can acquire its frozen recipient only when
+        // Core can prove address ownership at the original order timestamp.
+        run(&repository, "DELETE FROM ais_special_order_recipients", &[]).await;
         run(&repository, "DELETE FROM identity_providers", &[]).await;
         assert_eq!(
             settle(&repository, &authority, &permit, &order, NOW_MS).await.unwrap(),
             SpecialSeedsOutcome::AlreadyGranted
         );
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT pub_dress FROM ais_special_order_recipients")
+            .fetch_one(&repository.pool).await.unwrap(), owner.as_str());
         order.attributes.recipient_subject = "0x1other".to_owned();
         assert_eq!(
             settle(&repository, &authority, &permit, &order, NOW_MS).await.unwrap(),
