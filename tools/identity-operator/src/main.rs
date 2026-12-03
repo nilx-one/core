@@ -14,6 +14,11 @@ use nilxone_identity::{
 
 enum Command {
     List(OperatorBondKind),
+    VerifyTelegramRecipient {
+        owner: PubDress,
+        bot_id: i64,
+        actor_id: i64,
+    },
     Create {
         business: PubDress,
         owner: PubDress,
@@ -32,9 +37,19 @@ fn parse(words: &[String]) -> Result<Command, String> {
             .parse::<PubDress>()
             .map_err(|_| "invalid pub_dress".to_owned())
     };
+    let telegram_id = |value: &str| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0 && id.to_string() == value)
+            .ok_or_else(|| "invalid Telegram ID".to_owned())
+    };
     match args.as_slice() {
         ["list", "bonds"] => Ok(Command::List(OperatorBondKind::Human)),
         ["list", "business-bonds"] => Ok(Command::List(OperatorBondKind::Business)),
+        ["verify-telegram-recipient", owner, bot_id, actor_id] => Ok(Command::VerifyTelegramRecipient {
+            owner: address(owner)?, bot_id: telegram_id(bot_id)?, actor_id: telegram_id(actor_id)?,
+        }),
         ["create-business", business, owner] => Ok(Command::Create {
             business: address(business)?, owner: address(owner)?,
         }),
@@ -46,7 +61,7 @@ fn parse(words: &[String]) -> Result<Command, String> {
                 _ => return Err("role must be member or owner".into()),
             },
         }),
-        _ => Err("usage: list bonds|business-bonds; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner".into()),
+        _ => Err("usage: list bonds|business-bonds; verify-telegram-recipient OWNER BOT_ID ACTOR_ID; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner".into()),
     }
 }
 
@@ -64,12 +79,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let url = std::env::var("DATABASE_URL")?;
-    let read_only = matches!(&command, Command::List(_));
+    let read_only = matches!(
+        &command,
+        Command::List(_) | Command::VerifyTelegramRecipient { .. }
+    );
     let repo = IdentityRepository::connect_operator(&url, read_only).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let result = match command {
         Command::List(kind) => {
             serde_json::json!({"bonds": repo.operator_bonds(kind).await?})
+        }
+        Command::VerifyTelegramRecipient {
+            owner,
+            bot_id,
+            actor_id,
+        } => {
+            let verified = repo
+                .operator_verify_telegram_recipient(&owner, bot_id, actor_id, i64::try_from(now)?)
+                .await?;
+            serde_json::json!({"verified": verified})
         }
         Command::Create { business, owner } => {
             let status = match repo
@@ -115,6 +143,19 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_recipient_accepts_only_canonical_positive_ids() {
+        let command =
+            |id: &str| parse(&["verify-telegram-recipient", "0x0sky", "123", id].map(String::from));
+        assert!(matches!(
+            command("42"),
+            Ok(Command::VerifyTelegramRecipient { actor_id: 42, .. })
+        ));
+        for id in ["0", "-42", "042", "+42", "9223372036854775808"] {
+            assert!(command(id).is_err());
+        }
+    }
 
     #[test]
     fn owner_is_required_and_unagreed_lifecycle_operations_are_closed() {
