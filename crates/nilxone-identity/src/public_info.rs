@@ -98,6 +98,13 @@ impl AuthenticatedProfile {
     }
 }
 
+/// A role inside 0x1, separate from legacy Bond access and AIS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerRole {
+    Player,
+    GameMaster,
+}
+
 pub struct ChatBondState {
     pub seeds: u64,
     pub avaia: Option<ChatBondAvaia>,
@@ -181,6 +188,42 @@ impl PublicInfoRepository {
             .execute(&pool)
             .await?;
         Ok(Self { pool })
+    }
+
+    /// Read the current role of a live 0x1 product session, without using its
+    /// display address. No session returns `None`; no grant returns Player.
+    /// This is not an authorization check for privileged game actions.
+    pub async fn read_player_role(
+        &self,
+        owner: &AuthenticatedProfile,
+        now: u64,
+    ) -> Result<Option<PlayerRole>, PublicInfoError> {
+        let (Some(session), Ok(now)) = (&owner.session, i64::try_from(now)) else {
+            return Ok(None);
+        };
+        let is_game_master = sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE(r.role = 'game_master', 0)
+             FROM product_sessions s
+             JOIN public_profiles p
+               ON p.issuer = s.issuer AND p.subject = s.subject AND p.profile_id = s.profile_id
+             LEFT JOIN product_role_grants r ON r.profile_id = p.profile_id
+             WHERE s.token_hash = ? AND p.issuer = ? AND p.subject = ? AND p.profile_id = ?
+               AND s.expires_at > ?",
+        )
+        .bind(session)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .bind(&owner.profile.profile_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(is_game_master.map(|granted| {
+            if granted {
+                PlayerRole::GameMaster
+            } else {
+                PlayerRole::Player
+            }
+        }))
     }
 
     /// Read the current Bond's configured Avaia and server wallet under the

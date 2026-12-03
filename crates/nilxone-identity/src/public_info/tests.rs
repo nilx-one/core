@@ -118,6 +118,7 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
             "product_parked_payloads",
             "product_parking",
             "product_parking_parts",
+            "product_role_grants",
             "product_sessions",
             "public_profiles",
             "sqlite_sequence",
@@ -128,6 +129,60 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
             "telegram_login_transactions",
             "telegram_provider_proof_challenges"
         ]
+    );
+}
+
+#[tokio::test]
+async fn game_role_is_local_to_a_live_stable_product_profile() {
+    let repository = repository().await;
+    let first = active_owner(&repository, &identity("role-owner", Some("0x0sky"), NOW)).await;
+    assert_eq!(
+        repository.read_player_role(&first, NOW).await.unwrap(),
+        Some(PlayerRole::Player)
+    );
+
+    sqlx::query("INSERT INTO product_role_grants (profile_id, role) VALUES (?, 'game_master')")
+        .bind(&first.profile.profile_id)
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+
+    let renamed = repository
+        .attach(&identity("role-owner", Some("0x0sea"), NOW + 1))
+        .await
+        .unwrap();
+    assert_eq!(first.profile.profile_id, renamed.profile.profile_id);
+    assert_eq!(
+        repository.read_player_role(&renamed, NOW + 1).await.unwrap(),
+        None,
+        "an identity callback is not a live product session"
+    );
+    assert_eq!(
+        repository.read_player_role(&first, NOW + 1).await.unwrap(),
+        Some(PlayerRole::GameMaster)
+    );
+
+    let other = active_owner(&repository, &identity("other-owner", Some("0x0sky"), NOW)).await;
+    assert_eq!(
+        repository.read_player_role(&other, NOW + 1).await.unwrap(),
+        Some(PlayerRole::Player)
+    );
+    assert_eq!(
+        repository
+            .read_player_role(&first, NOW + 3_600)
+            .await
+            .unwrap(),
+        None
+    );
+
+    sqlx::query("DELETE FROM product_role_grants WHERE profile_id = ?")
+        .bind(&first.profile.profile_id)
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repository.read_player_role(&first, NOW + 1).await.unwrap(),
+        Some(PlayerRole::Player)
     );
 }
 

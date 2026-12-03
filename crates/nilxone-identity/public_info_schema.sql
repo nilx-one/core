@@ -16,6 +16,14 @@ CREATE TABLE IF NOT EXISTS public_profiles (
     PRIMARY KEY (issuer, subject)
 ) STRICT;
 
+-- Game roles belong to a stable 0x1 profile, never a mutable public name.
+-- No grant row is the ordinary Player role. Legacy Bond access is separate.
+CREATE TABLE IF NOT EXISTS product_role_grants (
+    profile_id TEXT PRIMARY KEY NOT NULL COLLATE BINARY
+        REFERENCES public_profiles(profile_id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role = 'game_master')
+) STRICT;
+
 -- Product sessions the HTTP host opens after a verified AIS callback. The
 -- host keeps the cookie and stores only a digest of its token here. A session
 -- names the exact (issuer, subject, profile_id) it was opened for, so a
