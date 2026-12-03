@@ -1,8 +1,9 @@
 // © 2026 aiaiaiai · aiaiaiai.org
 // SPDX-License-Identifier: MPL-2.0
 
-//! Deterministic decorative placement on the world's H3 grid.
+//! Deterministic map rules on the world's H3 grid.
 
+pub mod activity_zones;
 pub mod simulation;
 pub mod sync;
 
