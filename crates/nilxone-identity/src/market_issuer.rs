@@ -1130,6 +1130,13 @@ mod tests {
         crate::public_info::LegacyBondMigrationRepository::prepare(product)
             .await
             .expect("migration store");
+        // The fixture's Market order uses a fixed historical timestamp.
+        sqlx::query("UPDATE bond_address_periods SET from_ms = ? WHERE pub_dress = ?")
+            .bind(i64::try_from(CREATED_MS - 1).unwrap())
+            .bind(fixture.owner.as_str())
+            .execute(&fixture.pool)
+            .await
+            .expect("fixture address history");
         let subject = URL_SAFE_NO_PAD.encode([4_u8; 32]);
         for (sql, bind) in [
             (
@@ -1254,6 +1261,138 @@ mod tests {
         assert_eq!(again.expect("again"), Settlement::Fulfilled);
         assert_eq!(balance(&fixture).await, 360);
         assert_eq!(fixture.market.confirmations.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_ais_order_keeps_its_recipient_through_renames_and_retries() {
+        let fixture = fixture(1000).await;
+        let buyer = ais_buyer(&fixture).await;
+        telegram_order(&fixture);
+        let permit = permit(&buyer, NOW_MS, 7, &buyer.subject);
+        let worker = worker(&fixture, NOW_MS);
+        let renamed: PubDress = "0x0renamed".parse().unwrap();
+        let latest: PubDress = "0x0latest".parse().unwrap();
+        fixture
+            .repository
+            .rename_pub_dress(&fixture.owner, &renamed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO identities(pub_dress, identity_kind, created_at) VALUES (?, 'human', 1)",
+        )
+        .bind(fixture.owner.as_str())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            worker
+                .settle_with_authority(&authority(&buyer), &permit)
+                .await
+                .unwrap(),
+            Settlement::Fulfilled
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .read_seeds_balance(&renamed)
+                .await
+                .unwrap(),
+            360
+        );
+        assert_eq!(balance(&fixture).await, 0);
+        fixture
+            .repository
+            .rename_pub_dress(&renamed, &latest)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            worker
+                .settle_with_authority(&authority(&buyer), &permit)
+                .await
+                .unwrap(),
+            Settlement::Fulfilled
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .read_seeds_balance(&latest)
+                .await
+                .unwrap(),
+            360
+        );
+        assert!(
+            fixture
+                .repository
+                .read_subscription_clock(&latest, NOW_MS)
+                .await
+                .unwrap()
+                .special_remaining_ms
+                .get()
+                > 0
+        );
+        {
+            let confirmations = fixture.market.confirmations.lock().unwrap();
+            assert_eq!(confirmations.len(), 2);
+            assert!(
+                confirmations
+                    .iter()
+                    .all(|confirmation| confirmation.recipient_subject == "0x0sky")
+            );
+        }
+
+        fixture
+            .market
+            .orders
+            .lock()
+            .unwrap()
+            .get_mut("order-0001")
+            .unwrap()
+            .attributes
+            .recipient_subject = latest.as_str().to_owned();
+        assert_eq!(
+            worker
+                .settle_with_authority(&authority(&buyer), &permit)
+                .await
+                .unwrap(),
+            Settlement::Held
+        );
+        assert_eq!(fixture.market.confirmations.lock().unwrap().len(), 2);
+        assert!(fixture.market.rejections.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ais_order_for_a_different_recipient_is_refused_unpaid() {
+        let fixture = fixture(1000).await;
+        let buyer = ais_buyer(&fixture).await;
+        telegram_order(&fixture);
+        fixture
+            .market
+            .orders
+            .lock()
+            .unwrap()
+            .get_mut("order-0001")
+            .unwrap()
+            .attributes
+            .recipient_subject = "0x1other".to_owned();
+        let permit = permit(&buyer, NOW_MS, 7, &buyer.subject);
+
+        let outcome = worker(&fixture, NOW_MS)
+            .settle_with_authority(&authority(&buyer), &permit)
+            .await
+            .expect("settlement");
+
+        assert_eq!(outcome, Settlement::Rejected(rejection::INVALID_TERMS));
+        assert_eq!(fixture.market.status("order-0001"), "rejected");
+        assert_eq!(balance(&fixture).await, 1000);
+        let clock = fixture
+            .repository
+            .read_subscription_clock(&fixture.owner, NOW_MS)
+            .await
+            .expect("clock");
+        assert_eq!(clock.special_remaining_ms.get(), 0);
+        assert!(fixture.market.confirmations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
