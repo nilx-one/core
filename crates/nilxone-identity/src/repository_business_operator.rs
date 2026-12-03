@@ -81,6 +81,36 @@ impl IdentityRepository {
         Ok(matches)
     }
 
+    /// Private operator projection for delivery, not a GitHub artifact.
+    /// Use the same stable Bond and Telegram provider checks as the Bot inbox.
+    pub async fn operator_telegram_admin_recipients(
+        &self,
+        bot_id: i64,
+        now: i64,
+    ) -> Result<Vec<i64>, RepositoryError> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT c.actor_id
+             FROM telegram_chat_sessions c
+             JOIN product_sessions s ON s.token_hash = c.token_hash
+             JOIN public_profiles profile ON profile.profile_id = s.profile_id
+                 AND profile.issuer = s.issuer AND profile.subject = s.subject
+             JOIN legacy_bond_bindings b ON b.profile_id = profile.profile_id
+             JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
+             JOIN identities i ON i.pub_dress = k.legacy_pub_dress AND i.identity_kind = 'human'
+             JOIN bond_roles r ON r.pub_dress = i.pub_dress AND r.role = 'admin'
+             JOIN identity_providers p ON p.pub_dress = i.pub_dress AND p.provider = 'telegram'
+                 AND p.provider_subject = CAST(c.actor_id AS TEXT)
+             WHERE c.workload_subject = ? AND s.expires_at > ?
+                 AND profile.issuer = 'https://auth.aiaiaiai.org' AND c.actor_id > 0
+             ORDER BY c.actor_id",
+        )
+        .bind(format!("telegram-bot:{bot_id}"))
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Opens an existing operator-selected database WITHOUT initialization,
     /// backfills, schema migration, reserved-prefix grants or WAL-mode changes.
     /// Authorization and selection of the production volume belong to infra.
@@ -277,6 +307,71 @@ mod business_operator_tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn admin_recipients_require_current_roles_and_matching_telegram_bindings() {
+        let repo = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../public_info_schema.sql"))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../legacy_bond_migration_schema.sql"))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let address: PubDress = "0x1admex".parse().unwrap();
+        repo.register(&address, &ProviderIdentity::telegram(99), 1)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO bond_roles (pub_dress, role) VALUES ('0x1admex', 'admin');
+             INSERT INTO public_profiles (issuer, subject, profile_id, pub_dress, last_auth_time)
+                VALUES ('https://auth.aiaiaiai.org', 'subject', 'profile', '0x1admex', 1);
+             INSERT INTO product_sessions (token_hash, issuer, subject, profile_id, created_at, expires_at)
+                VALUES ('0123456789abcdef0123456789abcdef', 'https://auth.aiaiaiai.org', 'subject', 'profile', 1, 10);
+             INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash)
+                VALUES ('telegram-bot:123', 42, '0123456789abcdef0123456789abcdef');
+             INSERT INTO legacy_bond_keys (legacy_pub_dress) VALUES ('0x1admex');
+             INSERT INTO legacy_bond_bindings (bond_id, profile_id, linked_at)
+                SELECT bond_id, 'profile', 1 FROM legacy_bond_keys WHERE legacy_pub_dress = '0x1admex';",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert!(
+            repo.operator_telegram_admin_recipients(123, 9)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sqlx::query(
+            "UPDATE identity_providers SET provider_subject = '42'
+             WHERE pub_dress = '0x1admex' AND provider = 'telegram'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        for (bot, now, expected) in [(123, 9, vec![42]), (123, 10, vec![]), (124, 9, vec![])] {
+            assert_eq!(
+                repo.operator_telegram_admin_recipients(bot, now)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        sqlx::query("UPDATE bond_roles SET role = 'user' WHERE pub_dress = '0x1admex'")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert!(
+            repo.operator_telegram_admin_recipients(123, 9)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

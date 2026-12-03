@@ -14,6 +14,7 @@ use nilxone_identity::{
 
 enum Command {
     List(OperatorBondKind),
+    TelegramAdminRecipients(i64),
     VerifyTelegramRecipient {
         owner: PubDress,
         bot_id: i64,
@@ -47,6 +48,9 @@ fn parse(words: &[String]) -> Result<Command, String> {
     match args.as_slice() {
         ["list", "bonds"] => Ok(Command::List(OperatorBondKind::Human)),
         ["list", "business-bonds"] => Ok(Command::List(OperatorBondKind::Business)),
+        ["list", "telegram-admin-recipients", bot_id] => {
+            Ok(Command::TelegramAdminRecipients(telegram_id(bot_id)?))
+        }
         ["verify-telegram-recipient", owner, bot_id, actor_id] => Ok(Command::VerifyTelegramRecipient {
             owner: address(owner)?, bot_id: telegram_id(bot_id)?, actor_id: telegram_id(actor_id)?,
         }),
@@ -61,7 +65,7 @@ fn parse(words: &[String]) -> Result<Command, String> {
                 _ => return Err("role must be member or owner".into()),
             },
         }),
-        _ => Err("usage: list bonds|business-bonds; verify-telegram-recipient OWNER BOT_ID ACTOR_ID; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner".into()),
+        _ => Err("usage: list bonds|business-bonds; list telegram-admin-recipients BOT_ID; verify-telegram-recipient OWNER BOT_ID ACTOR_ID; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner".into()),
     }
 }
 
@@ -81,13 +85,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("DATABASE_URL")?;
     let read_only = matches!(
         &command,
-        Command::List(_) | Command::VerifyTelegramRecipient { .. }
+        Command::List(_)
+            | Command::TelegramAdminRecipients(_)
+            | Command::VerifyTelegramRecipient { .. }
     );
     let repo = IdentityRepository::connect_operator(&url, read_only).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let result = match command {
         Command::List(kind) => {
             serde_json::json!({"bonds": repo.operator_bonds(kind).await?})
+        }
+        Command::TelegramAdminRecipients(bot_id) => {
+            let chat_ids = repo
+                .operator_telegram_admin_recipients(bot_id, i64::try_from(now)?)
+                .await?;
+            serde_json::json!({"chat_ids": chat_ids})
         }
         Command::VerifyTelegramRecipient {
             owner,
