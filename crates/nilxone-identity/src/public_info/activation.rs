@@ -18,7 +18,7 @@ use nilxone_api::activation::{
 };
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction, sqlite::SqliteRow};
 
-use super::PublicInfoRepository;
+use super::{PublicInfoRepository, TransitionSigner, device_transition};
 
 const HOUR_SECONDS: i64 = 60 * 60;
 const REQUEST_COLUMNS: &str = "id, requester_token_hash, approver_token_hash, requester_label, \
@@ -152,7 +152,14 @@ impl PublicInfoRepository {
         now: u64,
     ) -> Result<ActivationState, ActivationError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = approve(&mut transaction, token_hash, request_id, clock(now)?).await;
+        let result = approve(
+            &mut transaction,
+            self.transitions.as_ref(),
+            token_hash,
+            request_id,
+            clock(now)?,
+        )
+        .await;
         settle(transaction, result).await
     }
 
@@ -185,6 +192,7 @@ impl PublicInfoRepository {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = upload(
             &mut transaction,
+            self.transitions.as_ref(),
             token_hash,
             request_id,
             part,
@@ -232,6 +240,7 @@ impl PublicInfoRepository {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = complete(
             &mut transaction,
+            self.transitions.as_ref(),
             token_hash,
             request_id,
             digest,
@@ -711,6 +720,7 @@ async fn cancel(
 
 async fn approve(
     connection: &mut SqliteConnection,
+    signer: &dyn TransitionSigner,
     token_hash: &str,
     request_id: &str,
     now: i64,
@@ -730,7 +740,7 @@ async fn approve(
         // already, so agreeing is the switch. The asking client fetches the
         // parked data once it is active.
         ActivationStatus::Pending if !request.approver_keeps_state => {
-            switch_active_client(connection, &session, &request, now).await?;
+            switch_active_client(connection, signer, &session, &request, None, now).await?;
             close(connection, &request.id, ActivationStatus::Completed, now).await?;
             request.status = ActivationStatus::Completed;
             let session = live_session(connection, token_hash, now).await?;
@@ -785,6 +795,7 @@ async fn decline(
 
 async fn upload(
     connection: &mut SqliteConnection,
+    signer: &dyn TransitionSigner,
     token_hash: &str,
     request_id: &str,
     part: UploadPartQuery,
@@ -861,7 +872,8 @@ async fn upload(
         // this transaction. This session is inactive afterwards.
         if let (false, Some(digest)) = (request.requester_keeps_state, digest) {
             park(connection, &session, &request.id, total, &digest, now).await?;
-            switch_active_client(connection, &session, &request, now).await?;
+            switch_active_client(connection, signer, &session, &request, Some(&digest), now)
+                .await?;
             close(connection, &request.id, ActivationStatus::Completed, now).await?;
             request.status = ActivationStatus::Completed;
             let session = live_session(connection, token_hash, now).await?;
@@ -958,6 +970,7 @@ async fn download(
 
 async fn complete(
     connection: &mut SqliteConnection,
+    signer: &dyn TransitionSigner,
     token_hash: &str,
     request_id: &str,
     digest: &str,
@@ -986,7 +999,7 @@ async fn complete(
             if stored.as_deref() != Some(digest) {
                 return Err(ActivationRefusal::SyncIncomplete.into());
             }
-            switch_active_client(connection, &session, &request, now).await?;
+            switch_active_client(connection, signer, &session, &request, Some(digest), now).await?;
             close(connection, &request.id, ActivationStatus::Completed, now).await?;
             request.status = ActivationStatus::Completed;
         }
@@ -1004,8 +1017,10 @@ async fn complete(
 /// transaction instead of activating anyone.
 async fn switch_active_client(
     connection: &mut SqliteConnection,
+    signer: &dyn TransitionSigner,
     session: &Session,
     request: &Request,
+    sync_digest: Option<&str>,
     now: i64,
 ) -> Result<(), sqlx::Error> {
     let advanced = sqlx::query(
@@ -1054,6 +1069,31 @@ async fn switch_active_client(
         .bind(&session.subject)
         .execute(&mut *connection)
         .await?;
+    // The key moves to another device: the transition is committed with
+    // the switch, bound to the completed sync.
+    if before != device {
+        let digest =
+            match sync_digest {
+                Some(digest) => digest.to_owned(),
+                None => sqlx::query_scalar::<_, String>(
+                    "SELECT digest FROM product_parked_payloads WHERE issuer = ? AND subject = ?",
+                )
+                .bind(&session.issuer)
+                .bind(&session.subject)
+                .fetch_one(&mut *connection)
+                .await?,
+            };
+        device_transition::record(
+            connection,
+            signer,
+            (&session.issuer, &session.subject),
+            &request.id,
+            (&before, &device),
+            &digest,
+            now,
+        )
+        .await?;
+    }
     if device == nilxone_api::activation::HOSTED_DEVICE && before != device {
         sqlx::query(
             "UPDATE product_sessions SET active = 1 \

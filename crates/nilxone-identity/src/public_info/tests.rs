@@ -113,6 +113,7 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
             "bot_notifications",
             "product_activation_requests",
             "product_activation_sync",
+            "product_device_transitions",
             "product_hosted_actions",
             "product_missed_sign_ins",
             "product_parked_payload_parts",

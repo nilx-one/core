@@ -166,3 +166,23 @@ CREATE TABLE IF NOT EXISTS product_hosted_actions (
     PRIMARY KEY (issuer, subject, action_id),
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
 ) STRICT;
+
+-- The signing-authority transitions of an owner's completed activations
+-- (0x1 DEVICE-TRANSITION). Written in the transaction that switches the
+-- active client; the signatures are empty while no signing authority is
+-- connected. Append-only.
+CREATE TABLE IF NOT EXISTS product_device_transitions (
+    issuer TEXT NOT NULL COLLATE BINARY,
+    subject TEXT NOT NULL COLLATE BINARY,
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    transition_id TEXT NOT NULL COLLATE BINARY CHECK (length(transition_id) = 32),
+    prev_device TEXT NOT NULL COLLATE BINARY,
+    next_device TEXT NOT NULL COLLATE BINARY,
+    activation_digest TEXT NOT NULL COLLATE BINARY CHECK (length(activation_digest) = 64),
+    t INTEGER NOT NULL CHECK (t >= 0),
+    sig_prev BLOB,
+    sig_next BLOB,
+    PRIMARY KEY (issuer, subject, seq),
+    UNIQUE (issuer, subject, transition_id),
+    FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
+) STRICT;
