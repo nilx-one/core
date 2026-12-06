@@ -59,6 +59,8 @@ impl AnimalRuntime {
         assignment: Assignment,
         final_snapshot: Option<FinalSnapshot<u64>>,
     ) -> AssignmentOutcome {
+        let final_snapshot =
+            final_snapshot.filter(|snapshot| snapshot.snapshot >= *self.state.snapshot());
         let outcome = self.state.assign(assignment, final_snapshot);
         if matches!(
             outcome,
@@ -108,20 +110,20 @@ impl AnimalRuntime {
 
     /// Accepts a full snapshot from the authenticated remote simulator.
     /// A caller must authenticate the sender and route within the same world.
-    pub fn receive(&mut self, sender: u64, update: Update<u64>) -> bool {
+    pub fn receive(&mut self, sender: u64, update: &Update<u64>) -> bool {
         if sender == self.runtime_id
             || update.world_id != self.world_id
             || update.entity_id != self.entity_id
         {
             return false;
         }
-        let Change::Snapshot { state } = update.change else {
+        let Change::Snapshot { state } = &update.change else {
             return false;
         };
-        if state < *self.state.snapshot() {
+        if *state < *self.state.snapshot() {
             return false;
         }
-        self.state.update(sender, update.epoch, update.sequence, state)
+        self.state.update(sender, update.epoch, update.sequence, *state)
     }
 }
 
@@ -158,7 +160,7 @@ mod tests {
         assert!(owner.tick(100).is_none());
         assert!(replica.tick(9000).is_none());
         let update = owner.tick(450).unwrap();
-        assert!(replica.receive(10, update));
+        assert!(replica.receive(10, &update));
         assert_eq!(owner.position(), replica.position());
         assert!(owner.tick(449).is_none());
 
@@ -180,7 +182,7 @@ mod tests {
         assert!(replica.tick(100000).is_none());
         assert!(owner.tick(6000).is_none());
         let update = replica.tick(100100).unwrap();
-        assert!(owner.receive(20, update));
+        assert!(owner.receive(20, &update));
         assert_eq!(*owner.state().snapshot(), 450);
         assert_eq!(owner.position(), replica.position());
     }
@@ -199,10 +201,10 @@ mod tests {
             sequence: 0,
             change: Change::Snapshot { state: 100 },
         };
-        assert!(!replica.receive(20, update("animal:2", 2)));
-        assert!(!replica.receive(20, update("animal:1", 1)));
-        assert!(!replica.receive(99, update("animal:1", 2)));
-        assert!(replica.receive(20, update("animal:1", 2)));
-        assert!(!replica.receive(20, update("animal:1", 2)));
+        assert!(!replica.receive(20, &update("animal:2", 2)));
+        assert!(!replica.receive(20, &update("animal:1", 1)));
+        assert!(!replica.receive(99, &update("animal:1", 2)));
+        assert!(replica.receive(20, &update("animal:1", 2)));
+        assert!(!replica.receive(20, &update("animal:1", 2)));
     }
 }
