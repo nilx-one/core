@@ -1623,10 +1623,11 @@ pub(super) async fn end_session(
         // still active moves no device.
         let others_active = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM product_sessions \
-             WHERE issuer = ? AND subject = ? AND active = 1)",
+             WHERE issuer = ? AND subject = ? AND active = 1 AND expires_at > ?)",
         )
         .bind(&issuer)
         .bind(&subject)
+        .bind(now)
         .fetch_one(&mut *connection)
         .await?;
         if !others_active {
