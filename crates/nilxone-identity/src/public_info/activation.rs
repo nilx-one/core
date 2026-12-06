@@ -1619,7 +1619,19 @@ pub(super) async fn end_session(
         .execute(&mut *connection)
         .await?;
     if active {
-        advance_epoch(connection, &issuer, &subject).await?;
+        // Hosted clients are active together: one leaving while another is
+        // still active moves no device.
+        let others_active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM product_sessions \
+             WHERE issuer = ? AND subject = ? AND active = 1)",
+        )
+        .bind(&issuer)
+        .bind(&subject)
+        .fetch_one(&mut *connection)
+        .await?;
+        if !others_active {
+            advance_epoch(connection, &issuer, &subject).await?;
+        }
     }
     Ok(())
 }

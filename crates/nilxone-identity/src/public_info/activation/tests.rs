@@ -46,8 +46,19 @@ async fn sign_in(
         })
         .await
         .unwrap();
+    // The chat is the hosted device; every other client here is a native
+    // device of its own.
     repository
-        .open_session(&owner, &token(name), label, "", None, now, now + ttl)
+        .open_session_for_test(
+            &owner,
+            &token(name),
+            !name.starts_with("telegram"),
+            label,
+            "",
+            None,
+            now,
+            now + ttl,
+        )
         .await
         .unwrap()
 }
@@ -937,19 +948,20 @@ async fn a_session_running_out_ends_its_part_in_a_request() {
         refused(repository.activation_state(&telegram, NOW + 1_000).await),
         ActivationRefusal::AuthenticationRequired
     );
-    // An expired session is not an active client: the next sign-in is.
+    // An expired session is not an active client: the next sign-in on the
+    // device that holds the key is.
     assert!(
         sign_in(
             &repository,
             "bond",
-            "phone",
+            "telegram-2",
             "Pixel · Chrome",
             NOW + 1_001,
             DAY
         )
         .await
     );
-    assert_eq!(active_clients(&repository).await, [token("phone")]);
+    assert_eq!(active_clients(&repository).await, [token("telegram-2")]);
 
     // The asking client's session runs out while its data waits.
     let repository = self::repository().await;
@@ -1310,9 +1322,10 @@ async fn signing_in_again_on_the_same_client_keeps_its_place() {
         let (repository, owner) = (&repository, &owner);
         async move {
             repository
-                .open_session(
+                .open_session_for_test(
                     owner,
                     &token(name),
+                    name.starts_with("browser"),
                     label,
                     "",
                     previous.as_deref(),
@@ -1918,7 +1931,16 @@ async fn sign_in_from(
         .await
         .unwrap();
     repository
-        .open_session(&owner, &token(name), label, place, None, now, now + DAY)
+        .open_session_for_test(
+            &owner,
+            &token(name),
+            !name.starts_with("telegram"),
+            label,
+            place,
+            None,
+            now,
+            now + DAY,
+        )
         .await
         .unwrap()
 }
@@ -2460,4 +2482,138 @@ async fn only_a_well_formed_device_opens_a_session() {
         count(&repository, "SELECT COUNT(*) FROM product_sessions").await,
         1
     );
+}
+
+#[tokio::test]
+async fn hosted_clients_are_active_together_and_ask_nobody() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    let after_first = epoch(&repository).await;
+    // The Mini App and a browser are the same hosted device: they join.
+    assert!(
+        sign_in(
+            &repository,
+            "bond",
+            "telegram-app",
+            "Telegram · Mini App",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    assert!(
+        sign_in(
+            &repository,
+            "bond",
+            "telegram-web",
+            "Mac · Safari",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    assert_eq!(
+        count(
+            &repository,
+            "SELECT COUNT(*) FROM product_sessions WHERE active = 1"
+        )
+        .await,
+        3
+    );
+    // Joining moved no device and asked nobody.
+    assert_eq!(epoch(&repository).await, after_first);
+    assert_eq!(
+        count(
+            &repository,
+            "SELECT COUNT(*) FROM product_activation_requests"
+        )
+        .await,
+        0
+    );
+    for name in ["telegram", "telegram-app", "telegram-web"] {
+        assert_eq!(
+            state(&repository, &token(name), NOW).await.state,
+            ClientState::AuthenticatedActive
+        );
+    }
+    // One leaving while others stay active moves no device either.
+    let owner = repository
+        .restore_session(&token("telegram"), NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    repository
+        .close_session(&token("telegram-web"), NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(epoch(&repository).await, after_first);
+    assert!(
+        repository
+            .publish_experience_carry(&owner, 1, 1, NOW + 1)
+            .await
+            .is_ok()
+    );
+    // The last one leaving does.
+    repository
+        .close_session(&token("telegram-app"), NOW + 2)
+        .await
+        .unwrap();
+    repository
+        .close_session(&token("telegram"), NOW + 3)
+        .await
+        .unwrap();
+    assert_eq!(epoch(&repository).await, after_first + 1);
+}
+
+#[tokio::test]
+async fn a_native_device_asks_and_a_hosted_sign_in_does_not_join_it() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(
+        sign_in(
+            &repository,
+            "bond",
+            "telegram-web",
+            "Mac · Safari",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    // A native device does not hold the key: it is inactive and may ask.
+    assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
+    let id = ask(&repository, &token("phone"), NOW).await;
+    assert_eq!(
+        state(&repository, &token("telegram"), NOW)
+            .await
+            .request
+            .map(|r| r.id),
+        Some(id.clone())
+    );
+    // Its device holds the key from now on: hosted sign-ins no longer join.
+    sqlx::query("UPDATE public_profiles SET active_device = 'native:phone'")
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE product_sessions SET active = 0 WHERE device = 'hosted'")
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE product_sessions SET active = 1 WHERE token_hash = ?")
+        .bind(token("phone"))
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+    assert!(
+        !sign_in(
+            &repository,
+            "bond",
+            "telegram-again",
+            TELEGRAM,
+            NOW + 1,
+            DAY
+        )
+        .await
+    );
+    assert_eq!(active_clients(&repository).await, [token("phone")]);
 }
