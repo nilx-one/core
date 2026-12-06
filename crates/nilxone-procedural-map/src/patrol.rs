@@ -114,8 +114,7 @@ fn walking_offset(offset: u64) -> u32 {
 
 fn bounded_index(step: u64, legs: usize) -> usize {
     // Validated routes have at most 510 legs on every supported target.
-    usize::try_from(step % u64::try_from(legs).expect("bounded route"))
-        .expect("bounded leg index")
+    usize::try_from(step % u64::try_from(legs).expect("bounded route")).expect("bounded leg index")
 }
 
 #[cfg(test)]
