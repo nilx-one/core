@@ -96,6 +96,27 @@ fn is_lower_hex(value: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The device of a Bond that serves every client keeping no Bond state of its
+/// own (0x1 Devices and Recovery, Hosted Device). One per Bond.
+pub const HOSTED_DEVICE: &str = "hosted";
+
+/// The longest id of a native device, after its `native:` prefix.
+pub const NATIVE_DEVICE_ID_MAX_BYTES: usize = 64;
+
+/// Whether `value` names a device of a Bond: [`HOSTED_DEVICE`], or `native:`
+/// and then 1 to [`NATIVE_DEVICE_ID_MAX_BYTES`] lowercase letters, digits or
+/// hyphens.
+#[must_use]
+pub fn is_device_id(value: &str) -> bool {
+    value == HOSTED_DEVICE
+        || value.strip_prefix("native:").is_some_and(|id| {
+            (1..=NATIVE_DEVICE_ID_MAX_BYTES).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
 /// Whether `value` may name a client: at most [`CLIENT_LABEL_MAX_BYTES`] and
 /// no control characters. An empty label is allowed and names nothing.
 #[must_use]
