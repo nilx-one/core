@@ -2617,3 +2617,129 @@ async fn a_native_device_asks_and_a_hosted_sign_in_does_not_join_it() {
     );
     assert_eq!(active_clients(&repository).await, [token("phone")]);
 }
+
+async fn bond_with_two_hosted_clients_and_a_phone() -> PublicInfoRepository {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(
+        sign_in(
+            &repository,
+            "bond",
+            "telegram-web",
+            "Mac · Safari",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
+    repository
+}
+
+async fn active_device(repository: &PublicInfoRepository) -> String {
+    sqlx::query_scalar("SELECT active_device FROM public_profiles")
+        .fetch_one(&repository.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn any_hosted_session_answers_and_the_key_moves_with_the_switch() {
+    let repository = bond_with_two_hosted_clients_and_a_phone().await;
+    let (chat, web, phone) = (token("telegram"), token("telegram-web"), token("phone"));
+    let id = ask(&repository, &phone, NOW).await;
+    // Both hosted sessions are the same client: each is asked, either answers.
+    for session in [&chat, &web] {
+        assert_eq!(
+            state(&repository, session, NOW).await.request.map(|r| r.id),
+            Some(id.clone())
+        );
+    }
+    repository.approve_activation(&web, &id, NOW).await.unwrap();
+    let data = payload(10);
+    let answer = upload(&repository, &web, &id, &data, NOW).await;
+    assert_eq!(answer.request.unwrap().status, ActivationStatus::Syncing);
+    let fetched = download(&repository, &phone, &id, 10, NOW + 1).await;
+    repository
+        .complete_activation(&phone, &id, &sync_digest(&fetched), NOW + 1)
+        .await
+        .unwrap();
+    // The device moved with the switch: the phone holds the key, no hosted
+    // session is active.
+    assert_eq!(
+        active_clients(&repository).await,
+        std::slice::from_ref(&phone)
+    );
+    assert_eq!(
+        active_device(&repository).await,
+        format!("native:{}", "phone")
+    );
+
+    // With the phone gone, a hosted sign-in has no key to ride on.
+    repository.close_session(&phone, NOW + 2).await.unwrap();
+    assert!(
+        !sign_in(
+            &repository,
+            "bond",
+            "telegram-again",
+            TELEGRAM,
+            NOW + 3,
+            DAY
+        )
+        .await
+    );
+    assert!(active_clients(&repository).await.is_empty());
+    assert_eq!(
+        state(&repository, &token("telegram-again"), NOW + 3)
+            .await
+            .state,
+        ClientState::SignInRequired
+    );
+}
+
+#[tokio::test]
+async fn a_hosted_session_leaving_hands_the_request_to_the_one_that_stays() {
+    let repository = bond_with_two_hosted_clients_and_a_phone().await;
+    let (chat, web, phone) = (token("telegram"), token("telegram-web"), token("phone"));
+    let id = ask(&repository, &phone, NOW).await;
+    repository
+        .approve_activation(&chat, &id, NOW)
+        .await
+        .unwrap();
+    repository.close_session(&chat, NOW + 1).await.unwrap();
+    // The request survives and the other hosted session carries it on.
+    assert_eq!(status_of(&repository, &id).await, "approved");
+    let answer = upload(&repository, &web, &id, &payload(10), NOW + 1).await;
+    assert_eq!(answer.request.unwrap().status, ActivationStatus::Syncing);
+    // The last hosted session leaving ends it.
+    repository.close_session(&web, NOW + 2).await.unwrap();
+    assert_eq!(status_of(&repository, &id).await, "interrupted");
+    assert_eq!(active_device(&repository).await, "hosted");
+}
+
+#[tokio::test]
+async fn an_approver_that_ran_out_is_replaced_by_a_live_hosted_session() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, 100).await);
+    assert!(
+        sign_in(
+            &repository,
+            "bond",
+            "telegram-web",
+            "Mac · Safari",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
+    let id = ask(&repository, &token("phone"), NOW).await;
+    // The chat session ran out; the web session still answers.
+    let seen = state(&repository, &token("telegram-web"), NOW + 101).await;
+    assert_eq!(seen.request.map(|r| r.id), Some(id.clone()));
+    assert_eq!(status_of(&repository, &id).await, "pending");
+    repository
+        .approve_activation(&token("telegram-web"), &id, NOW + 101)
+        .await
+        .unwrap();
+}

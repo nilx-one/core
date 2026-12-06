@@ -80,16 +80,6 @@ struct Request {
 }
 
 impl Request {
-    fn role_of(&self, session: &Session) -> Option<ActivationRole> {
-        if self.requester == session.token_hash {
-            Some(ActivationRole::Requester)
-        } else if self.approver == session.token_hash {
-            Some(ActivationRole::Approver)
-        } else {
-            None
-        }
-    }
-
     fn view(&self, role: ActivationRole) -> Result<ActivationRequestView, sqlx::Error> {
         Ok(ActivationRequestView {
             id: self.id.clone(),
@@ -1044,6 +1034,37 @@ async fn switch_active_client(
     .bind(now)
     .execute(&mut *connection)
     .await?;
+    // The key moves with the activity: the requester's device holds it now,
+    // and a hosted device brings every live hosted session with it.
+    let device =
+        sqlx::query_scalar::<_, String>("SELECT device FROM product_sessions WHERE token_hash = ?")
+            .bind(&request.requester)
+            .fetch_one(&mut *connection)
+            .await?;
+    let before = sqlx::query_scalar::<_, String>(
+        "SELECT active_device FROM public_profiles WHERE issuer = ? AND subject = ?",
+    )
+    .bind(&session.issuer)
+    .bind(&session.subject)
+    .fetch_one(&mut *connection)
+    .await?;
+    sqlx::query("UPDATE public_profiles SET active_device = ? WHERE issuer = ? AND subject = ?")
+        .bind(&device)
+        .bind(&session.issuer)
+        .bind(&session.subject)
+        .execute(&mut *connection)
+        .await?;
+    if device == nilxone_api::activation::HOSTED_DEVICE && before != device {
+        sqlx::query(
+            "UPDATE product_sessions SET active = 1 \
+             WHERE issuer = ? AND subject = ? AND device = 'hosted' AND expires_at > ?",
+        )
+        .bind(&session.issuer)
+        .bind(&session.subject)
+        .bind(now)
+        .execute(&mut *connection)
+        .await?;
+    }
     if advanced.rows_affected() == 1 && activated.rows_affected() == 1 {
         Ok(())
     } else {
@@ -1108,7 +1129,13 @@ async fn step_request(
         Some(row) => decode(&row)?,
         None => return Err(ActivationRefusal::RequestNotFound.into()),
     };
-    if request.role_of(&session) != Some(role) {
+    let mut request = request;
+    keep_approver(connection, &mut request, now).await?;
+    let allowed = match role {
+        ActivationRole::Requester => request.requester == session.token_hash,
+        ActivationRole::Approver => is_approver(connection, &request, &session, now).await?,
+    };
+    if !allowed {
         return Err(ActivationRefusal::RequestNotFound.into());
     }
     let request = advance(connection, &session, request, now).await?;
@@ -1178,6 +1205,7 @@ async fn advance(
     if !request.status.is_open() {
         return Ok(request);
     }
+    keep_approver(connection, &mut request, now).await?;
     let approver_is_active = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM product_sessions \
          WHERE token_hash = ? AND issuer = ? AND subject = ? AND active = 1 AND expires_at > ?)",
@@ -1223,6 +1251,117 @@ async fn advance(
         }
     }
     Ok(request)
+}
+
+/// Whether `session` answers for the request: it is the session that was
+/// active when the request was made, or another active session of the same
+/// hosted device. The hosted clients are one client, so any of them answers.
+async fn is_approver(
+    connection: &mut SqliteConnection,
+    request: &Request,
+    session: &Session,
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    if request.approver == session.token_hash {
+        return Ok(true);
+    }
+    if !session.active {
+        return Ok(false);
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM product_sessions a, product_sessions b \
+         WHERE a.token_hash = ? AND b.token_hash = ? \
+           AND a.issuer = b.issuer AND a.subject = b.subject \
+           AND a.active = 1 AND b.active = 1 AND a.expires_at > ? AND b.expires_at > ? \
+           AND a.device = 'hosted' AND b.device = 'hosted')",
+    )
+    .bind(&request.approver)
+    .bind(&session.token_hash)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *connection)
+    .await
+}
+
+/// Another live active session of the owner, which is a session of the same
+/// device: every active session of a Bond shares the device that holds the key.
+async fn another_active_session(
+    connection: &mut SqliteConnection,
+    issuer: &str,
+    subject: &str,
+    except: &str,
+    now: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT token_hash, client_label FROM product_sessions \
+         WHERE issuer = ? AND subject = ? AND active = 1 AND expires_at > ? AND token_hash <> ? \
+         ORDER BY created_at, token_hash LIMIT 1",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .bind(now)
+    .bind(except)
+    .fetch_optional(&mut *connection)
+    .await
+}
+
+/// The approving session ended or ran out while another session of its
+/// device is still active: that one answers from here, and the request goes
+/// on. Without one, `advance` interrupts the request as before.
+async fn keep_approver(
+    connection: &mut SqliteConnection,
+    request: &mut Request,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    if !request.status.is_open() {
+        return Ok(());
+    }
+    let live = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM product_sessions \
+         WHERE token_hash = ? AND active = 1 AND expires_at > ?)",
+    )
+    .bind(&request.approver)
+    .bind(now)
+    .fetch_one(&mut *connection)
+    .await?;
+    if live {
+        return Ok(());
+    }
+    let owner = sqlx::query_as::<_, (String, String)>(
+        "SELECT issuer, subject FROM product_activation_requests WHERE id = ?",
+    )
+    .bind(&request.id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some((issuer, subject)) = owner else {
+        return Ok(());
+    };
+    if let Some((token, label)) =
+        another_active_session(connection, &issuer, &subject, &request.requester, now).await?
+    {
+        repoint_approver(connection, request, &token, &label).await?;
+    }
+    Ok(())
+}
+
+async fn repoint_approver(
+    connection: &mut SqliteConnection,
+    request: &mut Request,
+    token: &str,
+    label: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE product_activation_requests SET approver_token_hash = ?, approver_label = ? \
+         WHERE id = ?",
+    )
+    .bind(token)
+    .bind(label)
+    .bind(&request.id)
+    .execute(&mut *connection)
+    .await?;
+    request.approver = token.to_owned();
+    request.approver_label = label.to_owned();
+    Ok(())
 }
 
 /// Keeps a request nobody answered as a missed sign-in attempt. The active
@@ -1428,10 +1567,14 @@ async fn state_with(
     } else if session.active {
         match open_request(connection, session).await? {
             Some(open) => {
+                let mut open = open;
+                keep_approver(connection, &mut open, now).await?;
                 let open = advance(connection, session, open, now).await?;
-                (open.status.is_open() && open.approver == session.token_hash)
-                    .then(|| open.view(ActivationRole::Approver))
-                    .transpose()?
+                if open.status.is_open() && is_approver(connection, &open, session, now).await? {
+                    Some(open.view(ActivationRole::Approver)?)
+                } else {
+                    None
+                }
             }
             None => None,
         }
@@ -1606,7 +1749,23 @@ pub(super) async fn end_session(
         let outcome = if open.try_get::<String, _>("requester_token_hash")? == token_hash {
             Some(ActivationStatus::Cancelled)
         } else if open.try_get::<String, _>("approver_token_hash")? == token_hash {
-            Some(ActivationStatus::Interrupted)
+            // Another active session of the same device answers from here.
+            if let Some((next, label)) =
+                another_active_session(connection, &issuer, &subject, token_hash, now).await?
+            {
+                sqlx::query(
+                    "UPDATE product_activation_requests \
+                     SET approver_token_hash = ?, approver_label = ? WHERE id = ?",
+                )
+                .bind(next)
+                .bind(label)
+                .bind(&id)
+                .execute(&mut *connection)
+                .await?;
+                None
+            } else {
+                Some(ActivationStatus::Interrupted)
+            }
         } else {
             None
         };
