@@ -3,9 +3,30 @@
 
 # Client activation: moving the active client
 
-Status: Core-owned rules, not activated in any host. Wire contract in `nilxone-api::activation`, authority in `nilxone-identity` (`PublicInfoRepository`). Owner decisions of 2026-11-12.
+Status: Core-owned rules, not activated in any host. Wire contract in `nilxone-api::activation`, authority in `nilxone-identity` (`PublicInfoRepository`). Owner decisions of 2026-11-12. Aligned on 2026-12-06 with the hosted device model, see [Alignment with the hosted device model](#alignment-with-the-hosted-device-model).
 
-The source contract is 0x1 `documents/15-devices-and-recovery.md` (Single Active Client) and `documents/15-telegram-browser-session-handoff.md`, as amended for those decisions in [nilx-one/0x1#86](https://github.com/nilx-one/0x1/pull/86).
+The source contract is 0x1 `documents/15-devices-and-recovery.md` (Single Active Client, Hosted Device, activation freeze) and `documents/15-telegram-browser-session-handoff.md` (hosted-to-native activation), as amended in [nilx-one/0x1#86](https://github.com/nilx-one/0x1/pull/86), [#98](https://github.com/nilx-one/0x1/pull/98), [#99](https://github.com/nilx-one/0x1/pull/99) and [#100](https://github.com/nilx-one/0x1/pull/100).
+
+## Alignment with the hosted device model
+
+The rules below were written for one session model with a single active session across every client of a Bond. 0x1 now separates three things, and this document keeps them apart:
+
+- **Core is a library.** Every client embeds it. It is not an API and not a server. The machinery described here (sessions, requests, the epoch, the data in transit) is Core code that a **hosted runtime** links and runs against its own store. The hosted runtime is today the server host, `nilx-one/web`, and its store is the Bond's [hosted device](https://github.com/nilx-one/0x1/blob/master/documents/15-devices-and-recovery.md#hosted-device).
+- **Hosted clients are one client.** The Telegram chat, the Mini App and a browser keep no Bond state, so they act through the hosted device and are active **together**. Moving between them is not an activation. Activation exists between the hosted client and a **native device** (a client that runs Core locally and keeps its own key and state), and between two native devices.
+- **The centralized API is narrow.** A native client reaches the hosted runtime only through the routes below, to ask, approve and carry the data of one activation, and for public data. It never sends its keys, and the hosted runtime never reads the data in transit.
+
+What the current code does not do yet, and the target it moves to:
+
+| Area | Code today | Target (0x1 #98–#100) |
+| --- | --- | --- |
+| Hosted clients | At most one session of a Bond is active, so a browser that signs in while the chat is active starts inactive and asks. | Every hosted session is active while the hosted device is `active`. A hosted sign-in joins by authentication alone and sends no request. |
+| Sign-in with no active session | The next sign-in is active. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks, or goes through `REC-REQ`. |
+| Activation freeze | Not enforced. The active client stops acting by `may_act`, which it follows; the store refuses nothing. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
+| Signing authority | An activation moves a session and no key. | The completing switch also moves signing authority by a transition the `active` device signs. The record is open in 0x1 `documents/17-protocol-constants-and-open-questions.md`; nothing here defines it. |
+| Hosted state | A client without device state is parked data (`requester_keeps_state = 0`, `approver_keeps_state = 0`). | The hosted store is the hosted device's state, kept per Bond. Parked data is a transitional device-state copy and is retired once the hosted store holds that state. |
+| Concurrent hosted actions | Not defined. | One order per Bond, and each explicit action signed at most once. The conflict rules are open in 0x1. |
+
+Each row is its own change. Until it lands, the sections below describe what the code does, and the target column wins where they differ. Nothing here activates a native device: none exists yet.
 
 ## The rule
 
@@ -13,7 +34,7 @@ A Bond's signed-in clients are product sessions. A session is **active** or **in
 
 - Signing in makes a session active only when the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
 - A signed-in inactive session becomes active in one way: it asks, the active client agrees inside its own session, the active client uploads its data, the asking client fetches all of it and proves that, and only then Core switches.
-- Agreeing needs no second factor: no password again and no passkey.
+- Agreeing needs no second factor: no password again and no passkey. The two factors of a move between devices are the asking client's authentication (a password or a provider sign-in, none for a client that still holds the Bond's session) and this agreement on the active client.
 - There is no objection window, no other confirmation route and no recovery here. Recovery exists only through a BondChain (`REC-REQ`).
 - Core owns all of it: the sessions, the request, the epoch, the data in transit and the switch. The aiaiaiai Identity Service authenticates a person and holds none of this. A host passes calls through and a client draws the answer.
 
@@ -236,9 +257,10 @@ Clients read answers through Core, in the Wasm and UniFFI bindings alike:
 ## Limits
 
 - No host serves these routes yet and no client draws them.
+- Every row of the table in [Alignment with the hosted device model](#alignment-with-the-hosted-device-model) is a gap between this code and the decided model.
 - Core does not notify the active client. A Telegram message, if a host sends one, is a pointer to open the client and carries no decision.
 - The data rests in the product store, unencrypted by Core, for as long as its request is open, at most the deadlines above. WAL frames written before a checkpoint may hold it a little longer.
-- The write boundary checks that the session is active. That the active client stops acting during its own handoff is `may_act`, which the client follows; the store does not yet refuse such a write.
+- The write boundary checks that the session is active. That the active client stops acting during its own handoff is `may_act`, which the client follows; the store does not yet refuse such a write. The activation freeze requires the store to refuse it.
 
 ## Verification
 
