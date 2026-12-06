@@ -172,6 +172,7 @@ impl PublicInfoRepository {
             .execute(&pool)
             .await?;
         add_session_activity(&pool).await?;
+        add_session_device(&pool).await?;
         sqlx::raw_sql(include_str!("../public_info_activation.sql"))
             .execute(&pool)
             .await?;
@@ -461,6 +462,59 @@ impl PublicInfoRepository {
         .await
     }
 
+    /// Tests only: opens a session of a hosted client, or of a native
+    /// device of its own. With no active session, a native device takes the
+    /// key first, as a Bond whose key sits there would.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_session_for_test(
+        &self,
+        owner: &AuthenticatedProfile,
+        token_hash: &str,
+        native: bool,
+        client_label: &str,
+        client_place: &str,
+        supersede_token_hash: Option<&str>,
+        now: u64,
+        expires_at: u64,
+    ) -> Result<bool, PublicInfoError> {
+        let device = if native {
+            let id: String = token_hash
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .take(16)
+                .collect();
+            format!("native:{id}")
+        } else {
+            nilxone_api::activation::HOSTED_DEVICE.to_owned()
+        };
+        if native {
+            sqlx::query(
+                "UPDATE public_profiles SET active_device = ? WHERE issuer = ? AND subject = ? \
+                 AND NOT EXISTS (SELECT 1 FROM product_sessions s \
+                    WHERE s.issuer = public_profiles.issuer \
+                      AND s.subject = public_profiles.subject AND s.active = 1)",
+            )
+            .bind(&device)
+            .bind(&owner.issuer)
+            .bind(&owner.subject)
+            .execute(&self.pool)
+            .await?;
+        }
+        self.open_session_on_device(
+            owner,
+            token_hash,
+            &device,
+            client_label,
+            client_place,
+            supersede_token_hash,
+            now,
+            expires_at,
+        )
+        .await
+    }
+
     /// [`Self::open_session`] for a client on `device`, `hosted` or
     /// `native:<id>` (`nilxone_api::activation::is_device_id`).
     ///
@@ -714,14 +768,32 @@ async fn open_session_in(
     .fetch_optional(&mut *transaction)
     .await?
     .unwrap_or(false);
-    let active = !another_is_active && holds_key;
+    // The hosted clients are one client: while the hosted device holds the
+    // key, a hosted sign-in joins the active ones without a request, unless
+    // a transfer is in flight. A native device has one active session.
+    let hosted = new.device == nilxone_api::activation::HOSTED_DEVICE;
+    let active = holds_key
+        && if hosted {
+            let native_is_active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM product_sessions \
+                 WHERE issuer = ? AND subject = ? AND active = 1 AND device <> 'hosted')",
+            )
+            .bind(&owner.issuer)
+            .bind(&owner.subject)
+            .fetch_one(&mut *transaction)
+            .await?;
+            !native_is_active
+                && !activation::is_frozen(transaction, &owner.issuer, &owner.subject, now).await?
+        } else {
+            !another_is_active
+        };
     // The profile is re-read inside the insert: a session is never
     // opened for a binding that no longer exists.
     let opened = sqlx::query(
         "INSERT INTO product_sessions \
          (token_hash, issuer, subject, profile_id, created_at, expires_at, active, client_label, \
-          client_place) \
-         SELECT ?, issuer, subject, profile_id, ?, ?, ?, ?, ? FROM public_profiles \
+          client_place, device) \
+         SELECT ?, issuer, subject, profile_id, ?, ?, ?, ?, ?, ? FROM public_profiles \
          WHERE issuer = ? AND subject = ? AND profile_id = ?",
     )
     .bind(token_hash)
@@ -730,6 +802,7 @@ async fn open_session_in(
     .bind(active)
     .bind(new.client_label)
     .bind(new.client_place)
+    .bind(new.device)
     .bind(&owner.issuer)
     .bind(&owner.subject)
     .bind(&owner.profile.profile_id)
@@ -747,7 +820,10 @@ async fn open_session_in(
         return Err(PublicInfoError::ProfileGone);
     }
     if active {
-        activation::advance_epoch(transaction, &owner.issuer, &owner.subject).await?;
+        // Joining the hosted clients that are active changes no device.
+        if !another_is_active {
+            activation::advance_epoch(transaction, &owner.issuer, &owner.subject).await?;
+        }
     } else if new.asks {
         activation::ask_on_sign_in(transaction, token_hash, now).await?;
     }
@@ -831,6 +907,28 @@ async fn add_sign_in_places(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *migration)
             .await?;
         }
+    }
+    migration.commit().await
+}
+
+/// Brings a store created before a session named its device up to the
+/// current shape: every earlier session was a hosted client.
+async fn add_session_device(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut migration = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let present = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('product_sessions') \
+         WHERE name = 'device')",
+    )
+    .fetch_one(&mut *migration)
+    .await?;
+    if !present {
+        sqlx::query(
+            "ALTER TABLE product_sessions ADD COLUMN device TEXT NOT NULL \
+             DEFAULT 'hosted' COLLATE BINARY CHECK (device = 'hosted' \
+             OR (substr(device, 1, 7) = 'native:' AND length(device) BETWEEN 8 AND 71))",
+        )
+        .execute(&mut *migration)
+        .await?;
     }
     migration.commit().await
 }

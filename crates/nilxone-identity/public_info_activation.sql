@@ -7,11 +7,14 @@
 -- the same file as the legacy identity store, which has its own
 -- `session_activation_requests`.
 
--- At most one active session per owner. Every statement that makes a session
--- active clears the owner's other active rows first, expired ones included.
-CREATE UNIQUE INDEX IF NOT EXISTS product_sessions_one_active
+-- Hosted sessions are one client and are active together; a native device
+-- has one session at a time that is active. So at most one active session
+-- per owner that is not hosted. Every statement that makes a session active
+-- clears the owner's other active rows first, expired ones included.
+DROP INDEX IF EXISTS product_sessions_one_active;
+CREATE UNIQUE INDEX IF NOT EXISTS product_sessions_one_active_native
 ON product_sessions (issuer, subject)
-WHERE active = 1;
+WHERE active = 1 AND device <> 'hosted';
 
 -- A request by an inactive session to become the active one. `epoch` is the
 -- owner's `session_epoch` when it was made and `approver_token_hash` the
