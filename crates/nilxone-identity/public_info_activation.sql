@@ -151,3 +151,18 @@ CREATE TABLE IF NOT EXISTS ais_security_events (
     jti TEXT PRIMARY KEY NOT NULL COLLATE BINARY CHECK (length(jti) BETWEEN 1 AND 128),
     received_at INTEGER NOT NULL CHECK (received_at >= 0)
 ) STRICT;
+
+-- The outcome of each explicit action a hosted client submitted, by the
+-- client-generated `action_id` (docs/client-activation.md, "Hosted actions").
+-- A repeat of an `action_id` returns this row and signs nothing again. The
+-- payload digest refuses an `action_id` reused for another payload.
+CREATE TABLE IF NOT EXISTS product_hosted_actions (
+    issuer TEXT NOT NULL COLLATE BINARY,
+    subject TEXT NOT NULL COLLATE BINARY,
+    action_id TEXT NOT NULL COLLATE BINARY CHECK (length(action_id) = 32),
+    payload_digest TEXT NOT NULL COLLATE BINARY CHECK (length(payload_digest) = 64),
+    signature BLOB NOT NULL,
+    created_at INTEGER NOT NULL CHECK (created_at >= 0),
+    PRIMARY KEY (issuer, subject, action_id),
+    FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
+) STRICT;

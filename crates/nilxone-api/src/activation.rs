@@ -84,6 +84,13 @@ pub fn is_request_id(value: &str) -> bool {
     value.len() == REQUEST_ID_LEN && is_lower_hex(value)
 }
 
+/// Whether `value` has the shape of an action id: a client-generated key for
+/// one explicit action, 32 lowercase hexadecimal characters like a request id.
+#[must_use]
+pub fn is_action_id(value: &str) -> bool {
+    is_request_id(value)
+}
+
 /// Whether `value` has the shape of a sync digest.
 #[must_use]
 pub fn is_sync_digest(value: &str) -> bool {

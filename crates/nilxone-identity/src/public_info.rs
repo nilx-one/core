@@ -25,6 +25,7 @@ mod activation;
 mod bot_admin;
 mod bot_notifications;
 mod bot_speech;
+mod hosted_action;
 mod legacy_migration;
 mod telegram_login;
 pub use telegram_login::{
@@ -58,6 +59,12 @@ pub enum PublicInfoError {
     SessionInactive,
     #[error("the profile is moving to another client and cannot change until the transfer ends")]
     ActivationFrozen,
+    #[error("the action id or payload is not valid")]
+    InvalidAction,
+    #[error("this action id was already used for another payload")]
+    ActionIdReused,
+    #[error("the hosted signing service is unavailable")]
+    SignerUnavailable,
     #[error("public information storage is unavailable")]
     Storage(#[from] sqlx::Error),
     #[error("Telegram session entropy is unavailable")]
