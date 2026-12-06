@@ -49,6 +49,8 @@ pub enum LegacyMigrationError {
     InvalidAisProof,
     #[error("this verified AIS subject already has a product profile")]
     IdentityConflict,
+    #[error("the Bond is moving to another client")]
+    ActivationFrozen,
     #[error("legacy Bond migration storage is unavailable")]
     Storage(#[from] sqlx::Error),
 }

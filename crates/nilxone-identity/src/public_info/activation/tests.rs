@@ -188,7 +188,7 @@ async fn can_write(repository: &PublicInfoRepository, token: &str, now: u64) -> 
         .await
         .unwrap()
         .unwrap();
-    match repository.publish_experience_carry(&owner, 1, 1).await {
+    match repository.publish_experience_carry(&owner, 1, 1, now).await {
         Ok(_) => true,
         Err(PublicInfoError::SessionInactive) => false,
         Err(other) => panic!("{other:?}"),
@@ -692,13 +692,15 @@ async fn the_asking_client_cancels_at_any_open_step() {
 }
 
 #[tokio::test]
-async fn a_newer_request_by_another_client_supersedes_the_open_one() {
+async fn a_newer_request_by_another_client_supersedes_a_pending_one() {
     let (repository, telegram, browser) = pair().await;
     assert!(!sign_in(&repository, "bond", "tablet", "iPad · Discord", NOW, DAY).await);
     let tablet = token("tablet");
     let data = payload(100);
 
-    let first = uploaded(&repository, &telegram, &browser, &data, NOW).await;
+    // Only a request nobody agreed to yet can be replaced: once the active
+    // client agrees the transfer is frozen (`a_transfer_in_flight_*`).
+    let first = ask(&repository, &browser, NOW).await;
     let second = ask(&repository, &tablet, NOW + 1).await;
     assert_ne!(first, second);
     assert_eq!(status_of(&repository, &first).await, "superseded");
@@ -1262,7 +1264,9 @@ async fn only_a_restored_active_session_writes() {
         .await
         .unwrap();
     assert!(matches!(
-        repository.publish_experience_carry(&callback, 5, 5).await,
+        repository
+            .publish_experience_carry(&callback, 5, 5, NOW)
+            .await,
         Err(PublicInfoError::SessionInactive)
     ));
     assert!(can_write(&repository, &telegram, NOW).await);
@@ -1280,7 +1284,9 @@ async fn only_a_restored_active_session_writes() {
         .await
         .unwrap();
     assert!(matches!(
-        repository.publish_experience_carry(&before, 9, 9).await,
+        repository
+            .publish_experience_carry(&before, 9, 9, NOW)
+            .await,
         Err(PublicInfoError::SessionInactive)
     ));
     assert!(can_write(&repository, &browser, NOW).await);
@@ -2096,6 +2102,162 @@ async fn a_password_change_ends_every_session_once() {
     assert_eq!(fresh.missed_attempt, None);
 }
 
+/// What a Bond write by the client behind `token` answers.
+async fn write_outcome(
+    repository: &PublicInfoRepository,
+    token: &str,
+    now: u64,
+) -> Result<(), PublicInfoError> {
+    let owner = repository
+        .restore_session(token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    repository
+        .publish_experience_carry(&owner, 1, 1, now)
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn a_transfer_in_flight_freezes_every_write() {
+    let (repository, telegram, browser) = pair().await;
+    assert!(write_outcome(&repository, &telegram, NOW).await.is_ok());
+
+    // A request nobody answered yet freezes nothing.
+    let id = ask(&repository, &browser, NOW).await;
+    assert!(write_outcome(&repository, &telegram, NOW).await.is_ok());
+
+    // From the approval on, the active client is frozen out; an inactive
+    // one stays inactive.
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        write_outcome(&repository, &telegram, NOW).await,
+        Err(PublicInfoError::ActivationFrozen)
+    ));
+    assert!(matches!(
+        write_outcome(&repository, &browser, NOW).await,
+        Err(PublicInfoError::SessionInactive)
+    ));
+    upload(&repository, &telegram, &id, b"data", NOW).await;
+    assert!(matches!(
+        write_outcome(&repository, &telegram, NOW).await,
+        Err(PublicInfoError::ActivationFrozen)
+    ));
+
+    // Taking the agreement back ends the request and the freeze.
+    repository
+        .decline_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&repository, &id).await, "objected");
+    assert!(write_outcome(&repository, &telegram, NOW).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_asking_client_leaving_ends_the_freeze() {
+    let (repository, telegram, browser) = pair().await;
+    let id = uploaded(&repository, &telegram, &browser, b"data", NOW).await;
+    assert!(matches!(
+        write_outcome(&repository, &telegram, NOW).await,
+        Err(PublicInfoError::ActivationFrozen)
+    ));
+    repository
+        .cancel_activation(&browser, &id, NOW)
+        .await
+        .unwrap();
+    assert!(write_outcome(&repository, &telegram, NOW).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_lapsed_step_no_longer_freezes_before_any_read_settles_it() {
+    let (repository, telegram, browser) = pair().await;
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    // The active client never uploads: no read ran, so the request is still
+    // `approved`, yet its step ran out.
+    let late = NOW + UPLOAD_SECONDS + 1;
+    assert_eq!(status_of(&repository, &id).await, "approved");
+    assert!(write_outcome(&repository, &telegram, late).await.is_ok());
+
+    // One second before the deadline it still freezes.
+    let (repository, telegram, browser) = pair().await;
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        write_outcome(&repository, &telegram, NOW + UPLOAD_SECONDS - 1).await,
+        Err(PublicInfoError::ActivationFrozen)
+    ));
+    // At the exact deadline the freeze has ended, without a prior read.
+    assert!(
+        write_outcome(&repository, &telegram, NOW + UPLOAD_SECONDS)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn signing_in_during_a_freeze_neither_asks_nor_takes_over() {
+    let (repository, telegram, browser) = pair().await;
+    let data = payload(10);
+    let id = uploaded(&repository, &telegram, &browser, &data, NOW).await;
+    let before = epoch(&repository).await;
+
+    // Another client signs in while the transfer is in flight: it stays
+    // inactive and does not supersede the request.
+    assert!(!sign_in(&repository, "bond", "tablet", "iPad · Safari", NOW + 1, DAY).await);
+    let tablet = token("tablet");
+    assert_eq!(status_of(&repository, &id).await, "syncing");
+    assert_eq!(
+        count(
+            &repository,
+            "SELECT COUNT(*) FROM product_activation_requests"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        active_clients(&repository).await,
+        std::slice::from_ref(&telegram)
+    );
+    assert_eq!(epoch(&repository).await, before);
+
+    // Asking by hand is refused the same way, and the transfer is untouched.
+    assert_eq!(
+        refused(repository.request_activation(&tablet, NOW + 1).await),
+        ActivationRefusal::ActivationFrozen
+    );
+    assert_eq!(status_of(&repository, &id).await, "syncing");
+    assert_eq!(state(&repository, &tablet, NOW + 1).await.request, None);
+
+    // The transfer completes as if nothing had signed in.
+    let fetched = download(&repository, &browser, &id, 10, NOW + 2).await;
+    repository
+        .complete_activation(&browser, &id, &sync_digest(&fetched), NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        active_clients(&repository).await,
+        std::slice::from_ref(&browser)
+    );
+
+    // Once it ended, the tablet may ask.
+    let asked = repository
+        .request_activation(&tablet, NOW + 3)
+        .await
+        .unwrap();
+    assert_eq!(asked.state, ClientState::ActivationPending);
+}
+
 /// Attaches `subject` and returns it, so a test can name the device that
 /// holds the key before any client signs in.
 async fn attach(
@@ -2211,6 +2373,65 @@ async fn signing_out_of_the_key_device_leaves_the_key_where_it_is() {
         .await
         .unwrap();
     assert_eq!(asked.state, ClientState::ActivationPending);
+}
+
+#[tokio::test]
+async fn requester_expiry_settles_freeze_on_write() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, 10).await);
+    let telegram = token("telegram");
+    let browser = token("browser");
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert!(
+        write_outcome(&repository, &telegram, NOW + 10)
+            .await
+            .is_ok()
+    );
+    assert_eq!(status_of(&repository, &id).await, "expired");
+}
+
+#[tokio::test]
+async fn independent_parking_mutations_are_frozen() {
+    let (repository, telegram, browser) = pair().await;
+    park(&repository, &telegram, b"original", NOW).await;
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(
+            repository
+                .park_part(
+                    &telegram,
+                    UploadPartQuery {
+                        offset: 0,
+                        total_bytes: 3,
+                    },
+                    b"new",
+                    NOW,
+                )
+                .await
+        ),
+        ActivationRefusal::ActivationFrozen
+    );
+    assert_eq!(
+        refused(
+            repository
+                .acknowledge_parked(&telegram, &sync_digest(b"original"), NOW)
+                .await
+        ),
+        ActivationRefusal::ActivationFrozen
+    );
+    assert_eq!(
+        fetch_parked(&repository, &telegram, 8, NOW).await,
+        b"original"
+    );
 }
 
 #[tokio::test]

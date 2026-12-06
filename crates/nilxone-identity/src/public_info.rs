@@ -56,6 +56,8 @@ pub enum PublicInfoError {
     InvalidSession,
     #[error("only the active client of a profile may change it")]
     SessionInactive,
+    #[error("the profile is moving to another client and cannot change until the transfer ends")]
+    ActivationFrozen,
     #[error("public information storage is unavailable")]
     Storage(#[from] sqlx::Error),
     #[error("Telegram session entropy is unavailable")]
@@ -341,39 +343,28 @@ impl PublicInfoRepository {
     ///
     /// Only the active client writes. `owner` must come from
     /// `restore_session`, and that session must be the active one in the
-    /// same statement that writes; otherwise `SessionInactive`.
+    /// same transaction that writes; otherwise `SessionInactive`.
+    ///
+    /// Nobody writes while an activation is frozen: from the active client's
+    /// approval until its request ends, `ActivationFrozen`
+    /// (`docs/client-activation.md`). A request past its deadline no longer
+    /// freezes, whether or not a read has settled it yet.
     pub async fn publish_experience_carry(
         &self,
         owner: &AuthenticatedProfile,
         bond_xp: u64,
         avaia_xp: u64,
+        now: u64,
     ) -> Result<PublicProfile, PublicInfoError> {
         if bond_xp > MAX_CARRY_XP || avaia_xp > MAX_CARRY_XP {
             return Err(PublicInfoError::InvalidExperience);
         }
+        let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
         let session = owner
             .session
             .as_deref()
             .ok_or(PublicInfoError::SessionInactive)?;
-        let row = sqlx::query(
-            "UPDATE public_profiles SET bond_xp = MAX(bond_xp, ?), avaia_xp = MAX(avaia_xp, ?) \
-             WHERE issuer = ? AND subject = ? AND profile_id = ? \
-               AND EXISTS (SELECT 1 FROM product_sessions s \
-                  WHERE s.token_hash = ? AND s.issuer = public_profiles.issuer \
-                    AND s.subject = public_profiles.subject AND s.active = 1) \
-             RETURNING profile_id, pub_dress, bond_xp, avaia_xp",
-        )
-        .bind(i64::try_from(bond_xp).map_err(|_| PublicInfoError::InvalidExperience)?)
-        .bind(i64::try_from(avaia_xp).map_err(|_| PublicInfoError::InvalidExperience)?)
-        .bind(&owner.issuer)
-        .bind(&owner.subject)
-        .bind(&owner.profile.profile_id)
-        .bind(session)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(row) = row {
-            return public_profile(row);
-        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let profile_exists = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM public_profiles \
              WHERE issuer = ? AND subject = ? AND profile_id = ?)",
@@ -381,13 +372,44 @@ impl PublicInfoRepository {
         .bind(&owner.issuer)
         .bind(&owner.subject)
         .bind(&owner.profile.profile_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        Err(if profile_exists {
-            PublicInfoError::SessionInactive
-        } else {
-            PublicInfoError::ProfileGone
-        })
+        if !profile_exists {
+            return Err(PublicInfoError::ProfileGone);
+        }
+        let active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM product_sessions \
+             WHERE token_hash = ? AND issuer = ? AND subject = ? AND active = 1 \
+               AND profile_id = ? AND expires_at > ?)",
+        )
+        .bind(session)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .bind(&owner.profile.profile_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !active {
+            return Err(PublicInfoError::SessionInactive);
+        }
+        if activation::is_frozen(&mut tx, &owner.issuer, &owner.subject, now).await? {
+            return Err(PublicInfoError::ActivationFrozen);
+        }
+        let row = sqlx::query(
+            "UPDATE public_profiles SET bond_xp = MAX(bond_xp, ?), avaia_xp = MAX(avaia_xp, ?) \
+             WHERE issuer = ? AND subject = ? AND profile_id = ? \
+             RETURNING profile_id, pub_dress, bond_xp, avaia_xp",
+        )
+        .bind(i64::try_from(bond_xp).map_err(|_| PublicInfoError::InvalidExperience)?)
+        .bind(i64::try_from(avaia_xp).map_err(|_| PublicInfoError::InvalidExperience)?)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .bind(&owner.profile.profile_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let profile = public_profile(row)?;
+        tx.commit().await?;
+        Ok(profile)
     }
 
     /// Opens a product session for the owner a verified callback just

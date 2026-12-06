@@ -108,6 +108,9 @@ impl LegacyBondMigrationRepository {
         if already_bound != 0 {
             return Err(LegacyMigrationError::AlreadyBound);
         }
+        if super::super::activation::is_frozen(&mut tx, &issuer, &subject, now_i64).await? {
+            return Err(LegacyMigrationError::ActivationFrozen);
+        }
         let occupied: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM public_profiles WHERE issuer = ? AND subject = ?)",
         )

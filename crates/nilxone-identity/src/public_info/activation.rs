@@ -331,6 +331,9 @@ impl PublicInfoRepository {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = async {
             let session = parking_session(&mut transaction, token_hash, now).await?;
+            if is_frozen(&mut transaction, &session.issuer, &session.subject, now).await? {
+                return Err(ActivationRefusal::ActivationFrozen.into());
+            }
             if let Some(parked) = parked_of(&mut transaction, &session).await? {
                 if parked.digest != digest {
                     return Err(ActivationRefusal::SyncIncomplete.into());
@@ -388,6 +391,9 @@ async fn park_step(
     now: i64,
 ) -> Step<ActivationState> {
     let session = parking_session(connection, token_hash, now).await?;
+    if is_frozen(connection, &session.issuer, &session.subject, now).await? {
+        return Err(ActivationRefusal::ActivationFrozen.into());
+    }
     part.validate(data.len())?;
     let offset = signed(part.offset)?;
     let total = signed(part.total_bytes)?;
@@ -605,6 +611,15 @@ async fn request(
     {
         let shown = (ActivationRole::Requester, own);
         return state_with(connection, &session, now, Some(shown)).await;
+    }
+    // An approved or syncing request is a transfer in flight and freezes the
+    // owner: nobody may supersede it. A request that is still pending
+    // freezes nothing and is superseded as before.
+    if open
+        .as_ref()
+        .is_some_and(|other| other.status != ActivationStatus::Pending)
+    {
+        return Err(ActivationRefusal::ActivationFrozen.into());
     }
     let (approver, approver_label) = sqlx::query_as::<_, (String, String)>(
         "SELECT token_hash, client_label FROM product_sessions \
@@ -1098,6 +1113,40 @@ async fn step_request(
     }
     let request = advance(connection, &session, request, now).await?;
     Ok((session, request))
+}
+
+/// Settle the owner's open request before an independent state mutation.
+pub(super) async fn is_frozen(
+    connection: &mut SqliteConnection,
+    issuer: &str,
+    subject: &str,
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    let token = sqlx::query_scalar::<_, String>(
+        "SELECT token_hash FROM product_sessions \
+         WHERE issuer = ? AND subject = ? AND active = 1 AND expires_at > ?",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .bind(now)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(token) = token else {
+        return Ok(false);
+    };
+    let session = match live_session(connection, &token, now).await {
+        Ok(session) => session,
+        Err(ActivationError::Storage(error)) => return Err(error),
+        Err(ActivationError::Refused(_)) => return Ok(false),
+    };
+    let Some(request) = open_request(connection, &session).await? else {
+        return Ok(false);
+    };
+    let request = advance(connection, &session, request, now).await?;
+    Ok(matches!(
+        request.status,
+        ActivationStatus::Approved | ActivationStatus::Syncing
+    ))
 }
 
 async fn open_request(

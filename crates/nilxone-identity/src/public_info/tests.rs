@@ -80,7 +80,7 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
     let repository = repository().await;
     let first = active_owner(&repository, &identity("subject-1", Some("0x0sky"), NOW)).await;
     let published = repository
-        .publish_experience_carry(&first, 120, 45)
+        .publish_experience_carry(&first, 120, 45, NOW)
         .await
         .unwrap();
     let renamed = repository
@@ -136,7 +136,7 @@ async fn matching_public_name_never_acquires_another_profile_or_its_data() {
     let repository = repository().await;
     let owner = active_owner(&repository, &identity("subject-1", Some("0x0sky"), NOW)).await;
     repository
-        .publish_experience_carry(&owner, 120, 45)
+        .publish_experience_carry(&owner, 120, 45, NOW)
         .await
         .unwrap();
     let other = repository
@@ -161,26 +161,26 @@ async fn public_projection_excludes_authentication_material_and_carries_are_idem
     )
     .await;
     let first = repository
-        .publish_experience_carry(&owner, 120, 45)
+        .publish_experience_carry(&owner, 120, 45, NOW)
         .await
         .unwrap();
     assert_eq!(
         repository
-            .publish_experience_carry(&owner, 120, 45)
+            .publish_experience_carry(&owner, 120, 45, NOW)
             .await
             .unwrap(),
         first
     );
     assert_eq!(
         repository
-            .publish_experience_carry(&owner, 10, 5)
+            .publish_experience_carry(&owner, 10, 5, NOW)
             .await
             .unwrap(),
         first
     );
     assert!(matches!(
         repository
-            .publish_experience_carry(&owner, MAX_CARRY_XP + 1, 0)
+            .publish_experience_carry(&owner, MAX_CARRY_XP + 1, 0, NOW)
             .await,
         Err(PublicInfoError::InvalidExperience)
     ));
@@ -207,7 +207,7 @@ async fn public_projection_excludes_authentication_material_and_carries_are_idem
         .await
         .unwrap();
     assert!(matches!(
-        repository.publish_experience_carry(&owner, 0, 0).await,
+        repository.publish_experience_carry(&owner, 0, 0, NOW).await,
         Err(PublicInfoError::ProfileGone)
     ));
 }
@@ -225,7 +225,10 @@ async fn profile_survives_reopening_and_concurrent_first_sign_ins() {
     let (a, b) = tokio::join!(first.attach(&sign_in), second.attach(&sign_in));
     assert_eq!(a.unwrap().profile, b.unwrap().profile);
     let a = active_owner(&first, &sign_in).await;
-    first.publish_experience_carry(&a, 120, 45).await.unwrap();
+    first
+        .publish_experience_carry(&a, 120, 45, NOW)
+        .await
+        .unwrap();
     first.pool.close().await;
     second.pool.close().await;
     let reopened = PublicInfoRepository::connect(&url).await.unwrap();
@@ -279,7 +282,7 @@ async fn file_store_allows_writes_while_another_pool_holds_a_read_snapshot() {
     assert_eq!(before, 0);
     let committed = tokio::time::timeout(
         Duration::from_secs(2),
-        writer.publish_experience_carry(&owner, 120, 45),
+        writer.publish_experience_carry(&owner, 120, 45, NOW),
     )
     .await
     .expect("WAL writer must not wait for the read snapshot")
@@ -308,7 +311,7 @@ async fn malformed_display_claim_on_a_known_subject_leaves_the_entire_row_unchan
     let repository = repository().await;
     let owner = active_owner(&repository, &identity("subject", Some("0x0sky"), NOW)).await;
     let published = repository
-        .publish_experience_carry(&owner, 120, 45)
+        .publish_experience_carry(&owner, 120, 45, NOW)
         .await
         .unwrap();
     for auth_time in [NOW - 1, NOW, NOW + 1] {
@@ -532,7 +535,7 @@ async fn a_session_restores_its_owner_until_it_expires_or_is_closed() {
         .expect("live session");
     assert_eq!(restored.profile, owner.profile);
     repository
-        .publish_experience_carry(&restored, 7, 3)
+        .publish_experience_carry(&restored, 7, 3, NOW)
         .await
         .unwrap();
     let again = repository

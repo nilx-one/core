@@ -687,6 +687,7 @@ refusals! {
         InvalidSyncDigest => ("invalid_sync_digest", 422),
         SyncIncomplete => ("sync_incomplete", 409),
         ParkedNotFound => ("parked_data_not_found", 404),
+        ActivationFrozen => ("activation_frozen", 409),
     }
 }
 
