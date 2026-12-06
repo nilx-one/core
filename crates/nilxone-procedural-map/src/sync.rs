@@ -254,7 +254,10 @@ mod tests {
             receive_peer_snapshot(&wire, 99, &scope, &mut entity),
             Err(PeerSnapshotError::NotSimulator)
         );
-        assert_eq!(receive_peer_snapshot(&wire, 10, &scope, &mut entity), Ok(()));
+        assert_eq!(
+            receive_peer_snapshot(&wire, 10, &scope, &mut entity),
+            Ok(())
+        );
         assert_eq!(entity.sequence(), Some(update.sequence));
         assert_eq!(
             receive_peer_snapshot(&wire, 10, &scope, &mut entity),
@@ -288,20 +291,65 @@ mod tests {
             Err(PeerSnapshotError::NotInterested)
         );
         assert_eq!(
-            receive_peer_snapshot(&wire.replace("map-v1:2", "map-v1:3"), 20, &scope, &mut entity),
+            receive_peer_snapshot(
+                &wire.replace("map-v1:2", "map-v1:3"),
+                20,
+                &scope,
+                &mut entity
+            ),
             Err(PeerSnapshotError::WrongEntity)
         );
-        assert_eq!(receive_peer_snapshot(&wire, 20, &scope, &mut entity), Ok(()));
-        assert_eq!(entity.snapshot(), &8);
         assert_eq!(
-            receive_peer_snapshot(&" ".repeat(MAX_PEER_SNAPSHOT_BYTES + 1), 20, &scope, &mut entity),
+            receive_peer_snapshot(&wire, 20, &scope, &mut entity),
+            Ok(())
+        );
+        assert_eq!(entity.snapshot(), &8);
+        assert_eq!(entity.snapshot(), &8);
+    }
+
+    #[test]
+    fn peer_snapshots_refuse_oversized_and_delta_payloads() {
+        use crate::simulation::{Assignment, EntityState};
+
+        let cell = "8928308280fffff".parse().unwrap();
+        let scope = PeerScope {
+            world_id: "world",
+            entity_id: "map-v1:2",
+            entity_cell: cell,
+            recipient_cell: cell,
+            ring: 0,
+        };
+        let mut entity = EntityState::new(
+            Assignment {
+                epoch: 3,
+                simulator: Some(20),
+            },
+            8_u8,
+        );
+        let mut update = Update {
+            world_id: "world".into(),
+            entity_id: "map-v1:2".into(),
+            epoch: 3,
+            sequence: 0,
+            change: Change::Snapshot { state: 8_u8 },
+        };
+        assert_eq!(
+            receive_peer_snapshot(
+                &" ".repeat(MAX_PEER_SNAPSHOT_BYTES + 1),
+                20,
+                &scope,
+                &mut entity
+            ),
             Err(PeerSnapshotError::TooLarge)
         );
         update.change = Change::Delta {
             base_sequence: 0,
             state: 9,
         };
-        assert_eq!(encode_peer_snapshot(&update), Err(PeerSnapshotError::DeltaUnsupported));
+        assert_eq!(
+            encode_peer_snapshot(&update),
+            Err(PeerSnapshotError::DeltaUnsupported)
+        );
         let delta = serde_json::to_string(&update).unwrap();
         assert_eq!(
             receive_peer_snapshot(&delta, 20, &scope, &mut entity),
