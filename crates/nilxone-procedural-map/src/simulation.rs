@@ -191,7 +191,8 @@ fn select_simulator_from<'a>(
 
 /// A committed assignment. Epochs are scoped to a single entity and allocated
 /// by the coordination layer, which must agree on assignments before applying them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub epoch: u64,
     pub simulator: Option<u64>,
@@ -216,6 +217,16 @@ pub enum AssignmentOutcome {
     AppliedWithoutSnapshot,
 }
 
+/// A trusted local checkpoint including the stream cursor. Persist atomically
+/// with the payload; the host scopes the record to its world and entity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityCheckpoint<T> {
+    assignment: Assignment,
+    sequence: Option<u64>,
+    snapshot: T,
+}
+
 /// Holds the latest accepted state of one procedural entity across handoffs.
 /// The payload can represent animal behaviour or any other simulated state.
 #[derive(Debug)]
@@ -233,6 +244,30 @@ impl<T> EntityState<T> {
             assignment,
             sequence: None,
             snapshot,
+        }
+    }
+
+    /// Restores a trusted local checkpoint without resetting the stream cursor.
+    /// The host must reconcile the assignment with coordination before publishing.
+    #[must_use]
+    pub fn restore(checkpoint: EntityCheckpoint<T>) -> Self {
+        Self {
+            assignment: checkpoint.assignment,
+            sequence: checkpoint.sequence,
+            snapshot: checkpoint.snapshot,
+        }
+    }
+
+    /// Exports the entire accepted state for atomic persistence by the host.
+    #[must_use]
+    pub fn checkpoint(&self) -> EntityCheckpoint<T>
+    where
+        T: Clone,
+    {
+        EntityCheckpoint {
+            assignment: self.assignment,
+            sequence: self.sequence,
+            snapshot: self.snapshot.clone(),
         }
     }
 
@@ -486,6 +521,41 @@ mod tests {
 #[cfg(test)]
 mod handoff_tests {
     use super::{Assignment, AssignmentOutcome, EntityState, FinalSnapshot};
+
+    #[test]
+    fn checkpoint_recovery_preserves_cursor_and_sleep_fence() {
+        let initial = Assignment {
+            epoch: 1,
+            simulator: Some(10),
+        };
+        let mut entity = EntityState::new(initial, 0_u8);
+        assert!(entity.update(10, 1, 4, 7));
+        let wire = serde_json::to_string(&entity.checkpoint()).unwrap();
+        let mut restored = EntityState::<u8>::restore(serde_json::from_str(&wire).unwrap());
+        assert_eq!(restored.snapshot(), &7);
+        assert_eq!(restored.sequence(), Some(4));
+        assert!(!restored.update(10, 1, 3, 1));
+        assert!(!restored.update(10, 1, 4, 2));
+        assert!(restored.update(10, 1, 5, 8));
+
+        let sleep = Assignment {
+            epoch: 2,
+            simulator: None,
+        };
+        assert_eq!(restored.assign(sleep, None), AssignmentOutcome::Applied);
+        let wire = serde_json::to_string(&restored.checkpoint()).unwrap();
+        let mut restored = EntityState::<u8>::restore(serde_json::from_str(&wire).unwrap());
+        assert_eq!(restored.assignment(), sleep);
+        assert_eq!(restored.snapshot(), &8);
+        assert!(!restored.update(10, 1, 6, 9));
+        assert!(!restored.update(10, 2, 0, 9));
+        let awake = Assignment {
+            epoch: 3,
+            simulator: Some(20),
+        };
+        assert_eq!(restored.assign(awake, None), AssignmentOutcome::Applied);
+        assert!(restored.update(20, 3, 0, 10));
+    }
 
     #[test]
     fn bad_final_snapshot_cannot_veto_assignment() {
