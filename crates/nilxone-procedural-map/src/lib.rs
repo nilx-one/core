@@ -4,6 +4,7 @@
 //! Deterministic map rules on the world's H3 grid.
 
 pub mod activity_zones;
+pub mod patrol;
 pub mod simulation;
 pub mod sync;
 
