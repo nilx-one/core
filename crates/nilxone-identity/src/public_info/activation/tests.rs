@@ -1463,6 +1463,15 @@ async fn a_store_from_before_activation_keeps_every_session_and_one_active() {
     let mut active = active_clients(&reopened).await;
     active.sort();
     assert_eq!(active, [token("older"), token("only")]);
+    // Every Bond of the earlier store is served by the hosted device.
+    assert_eq!(
+        count(
+            &reopened,
+            "SELECT COUNT(*) FROM public_profiles WHERE active_device = 'hosted'"
+        )
+        .await,
+        2
+    );
 }
 
 /// Signs `name` in as the owner's Telegram chat: a client that keeps no
@@ -1490,6 +1499,7 @@ async fn sign_in_chat(
         &owner,
         &super::super::NewSession {
             token_hash: &token(name),
+            device: nilxone_api::activation::HOSTED_DEVICE,
             client_label: "Telegram · Chat",
             client_place: "",
             asks: false,
@@ -2084,4 +2094,149 @@ async fn a_password_change_ends_every_session_once() {
     let fresh = state(&repository, &token("mac"), later + 3).await;
     assert!(fresh.active);
     assert_eq!(fresh.missed_attempt, None);
+}
+
+/// Attaches `subject` and returns it, so a test can name the device that
+/// holds the key before any client signs in.
+async fn attach(
+    repository: &PublicInfoRepository,
+    subject: &str,
+) -> super::super::AuthenticatedProfile {
+    repository
+        .attach(&VerifiedSignIn {
+            issuer: ISSUER.to_owned(),
+            subject: subject.to_owned(),
+            pub_dress: None,
+            auth_time: NOW,
+        })
+        .await
+        .unwrap()
+}
+
+async fn hold_key(repository: &PublicInfoRepository, device: &str) {
+    sqlx::query("UPDATE public_profiles SET active_device = ?")
+        .bind(device)
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+}
+
+async fn sign_in_on(
+    repository: &PublicInfoRepository,
+    owner: &super::super::AuthenticatedProfile,
+    name: &str,
+    device: &str,
+    now: u64,
+) -> bool {
+    repository
+        .open_session_on_device(owner, &token(name), device, name, "", None, now, now + DAY)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_bond_is_served_by_the_hosted_device_unless_it_says_otherwise() {
+    let repository = repository().await;
+    let owner = attach(&repository, "bond").await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT active_device FROM public_profiles")
+            .fetch_one(&repository.pool)
+            .await
+            .unwrap(),
+        "hosted"
+    );
+    // With the hosted device holding the key, a hosted sign-in is the active
+    // client, as before.
+    assert!(sign_in_on(&repository, &owner, "chat", "hosted", NOW).await);
+}
+
+#[tokio::test]
+async fn no_active_session_does_not_hand_activity_to_a_device_without_the_key() {
+    let repository = repository().await;
+    let owner = attach(&repository, "bond").await;
+    hold_key(&repository, "native:phone").await;
+
+    // Nobody is active and the key is on the phone: a hosted sign-in, even
+    // with a valid password, is inactive.
+    assert!(!sign_in_on(&repository, &owner, "browser", "hosted", NOW).await);
+    let browser = token("browser");
+    assert!(active_clients(&repository).await.is_empty());
+    assert_eq!(epoch(&repository).await, 0);
+    assert_eq!(
+        state(&repository, &browser, NOW).await.state,
+        ClientState::SignInRequired
+    );
+    assert_eq!(
+        refused(repository.request_activation(&browser, NOW).await),
+        ActivationRefusal::NoActiveClient
+    );
+    assert!(!can_write(&repository, &browser, NOW).await);
+
+    // Another native device is no better than the hosted one.
+    assert!(!sign_in_on(&repository, &owner, "tablet", "native:tablet", NOW).await);
+    assert!(active_clients(&repository).await.is_empty());
+
+    // The device that holds the key signs in: it is the active client.
+    assert!(sign_in_on(&repository, &owner, "phone", "native:phone", NOW + 1).await);
+    assert_eq!(active_clients(&repository).await, [token("phone")]);
+    assert_eq!(epoch(&repository).await, 1);
+    assert!(can_write(&repository, &token("phone"), NOW + 1).await);
+}
+
+#[tokio::test]
+async fn signing_out_of_the_key_device_leaves_the_key_where_it_is() {
+    let repository = repository().await;
+    let owner = attach(&repository, "bond").await;
+    hold_key(&repository, "native:phone").await;
+    assert!(sign_in_on(&repository, &owner, "phone", "native:phone", NOW).await);
+    repository
+        .close_session(&token("phone"), NOW + 1)
+        .await
+        .unwrap();
+    assert!(active_clients(&repository).await.is_empty());
+
+    // A password sign-in on the hosted device cannot take what the phone holds.
+    assert!(!sign_in_on(&repository, &owner, "browser", "hosted", NOW + 2).await);
+    assert!(active_clients(&repository).await.is_empty());
+    assert_eq!(
+        state(&repository, &token("browser"), NOW + 2).await.state,
+        ClientState::SignInRequired
+    );
+
+    // The phone signing in again is the active client, and the browser can
+    // then ask it as usual.
+    assert!(sign_in_on(&repository, &owner, "phone-again", "native:phone", NOW + 3).await);
+    let asked = repository
+        .request_activation(&token("browser"), NOW + 3)
+        .await
+        .unwrap();
+    assert_eq!(asked.state, ClientState::ActivationPending);
+}
+
+#[tokio::test]
+async fn only_a_well_formed_device_opens_a_session() {
+    let repository = repository().await;
+    let owner = attach(&repository, "bond").await;
+    for device in [
+        "",
+        "native:",
+        "native:Phone",
+        "native:ph one",
+        "Hosted",
+        "laptop",
+        &format!("native:{}", "a".repeat(65)),
+    ] {
+        let result = repository
+            .open_session_on_device(&owner, &token("x"), device, "", "", None, NOW, NOW + DAY)
+            .await;
+        assert!(
+            matches!(result, Err(PublicInfoError::InvalidSession)),
+            "{device:?}"
+        );
+    }
+    assert!(sign_in_on(&repository, &owner, "ok", "hosted", NOW).await);
+    assert_eq!(
+        count(&repository, "SELECT COUNT(*) FROM product_sessions").await,
+        1
+    );
 }

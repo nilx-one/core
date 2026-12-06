@@ -535,3 +535,27 @@ fn a_client_reads_a_state_or_a_reason_and_never_guesses_a_switch() {
     );
     assert_eq!(read_activation_wire(true, "{}"), unavailable);
 }
+
+#[test]
+fn a_device_is_hosted_or_a_lowercase_native_id() {
+    use super::{HOSTED_DEVICE, NATIVE_DEVICE_ID_MAX_BYTES, is_device_id};
+    assert!(is_device_id(HOSTED_DEVICE));
+    assert!(is_device_id("native:phone-1"));
+    assert!(is_device_id(&format!(
+        "native:{}",
+        "a".repeat(NATIVE_DEVICE_ID_MAX_BYTES)
+    )));
+    for refused in [
+        "",
+        "native:",
+        "native:Phone",
+        "native:a_b",
+        "native:ph one",
+        "Hosted",
+        "hosted ",
+        "laptop",
+        &format!("native:{}", "a".repeat(NATIVE_DEVICE_ID_MAX_BYTES + 1)),
+    ] {
+        assert!(!is_device_id(refused), "{refused:?}");
+    }
+}

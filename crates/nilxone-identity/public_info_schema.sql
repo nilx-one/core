@@ -13,6 +13,12 @@ CREATE TABLE IF NOT EXISTS public_profiles (
     avaia_xp INTEGER NOT NULL DEFAULT 0 CHECK (avaia_xp BETWEEN 0 AND 1000000000),
     -- Counts every change of the active client (docs/client-activation.md).
     session_epoch INTEGER NOT NULL DEFAULT 0 CHECK (session_epoch >= 0),
+    -- The device that holds the Bond's `active` key (0x1 Devices and
+    -- Recovery): `hosted`, or `native:<id>`. A sign-in becomes the active
+    -- client only on this device, and no active session never moves it.
+    active_device TEXT NOT NULL DEFAULT 'hosted' COLLATE BINARY CHECK (
+        active_device = 'hosted'
+        OR (substr(active_device, 1, 7) = 'native:' AND length(active_device) BETWEEN 8 AND 71)),
     PRIMARY KEY (issuer, subject)
 ) STRICT;
 

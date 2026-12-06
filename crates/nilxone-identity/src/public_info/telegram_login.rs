@@ -441,6 +441,7 @@ impl PublicInfoRepository {
             &owner,
             &super::NewSession {
                 token_hash: &token_hash,
+                device: nilxone_api::activation::HOSTED_DEVICE,
                 client_label: TELEGRAM_CHAT_CLIENT_LABEL,
                 client_place: "",
                 asks: false,
