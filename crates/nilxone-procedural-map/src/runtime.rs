@@ -123,7 +123,8 @@ impl AnimalRuntime {
         if *state < *self.state.snapshot() {
             return false;
         }
-        self.state.update(sender, update.epoch, update.sequence, *state)
+        self.state
+            .update(sender, update.epoch, update.sequence, *state)
     }
 }
 
@@ -179,9 +180,9 @@ mod tests {
         assert_eq!(owner.assign(awake, None), AssignmentOutcome::Applied);
         assert_eq!(replica.assign(awake, None), AssignmentOutcome::Applied);
         assert_eq!(owner.position(), replica.position());
-        assert!(replica.tick(100000).is_none());
+        assert!(replica.tick(100_000).is_none());
         assert!(owner.tick(6000).is_none());
-        let update = replica.tick(100100).unwrap();
+        let update = replica.tick(100_100).unwrap();
         assert!(owner.receive(20, &update));
         assert_eq!(*owner.state().snapshot(), 450);
         assert_eq!(owner.position(), replica.position());
