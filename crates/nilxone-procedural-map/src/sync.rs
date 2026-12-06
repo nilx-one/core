@@ -19,14 +19,17 @@ pub struct Update<T> {
     pub change: Change<T>,
 }
 
-fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let id = String::deserialize(deserializer)?;
-    if id.is_empty()
-        || id.len() > 128
-        || !id
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_'))
-    {
+}
+
+fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !valid_id(&id) {
         return Err(de::Error::custom("invalid procedural identifier"));
     }
     Ok(id)
@@ -128,9 +131,184 @@ impl<T> MotionQueue<T> {
     }
 }
 
+/// Maximum UTF-8 payload size for the unreliable procedural snapshot channel.
+pub const MAX_PEER_SNAPSHOT_BYTES: usize = 16 * 1024;
+
+/// Shared transport label; adapters must not define a second wire protocol.
+pub const PEER_SNAPSHOT_CHANNEL: &str = "nilx-one.procedural.snapshot.v1";
+
+/// A rejection leaves the entity and its cursor unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerSnapshotError {
+    InvalidWire,
+    TooLarge,
+    WrongEntity,
+    NotInterested,
+    NotSimulator,
+    WrongEpoch,
+    StaleSequence,
+    DeltaUnsupported,
+}
+
+/// Applies a full snapshot from an authenticated peer. The host supplies
+/// the peer runtime ID, committed entity state, and authorized world/cells;
+/// these values must never be inferred from the incoming payload.
+///
+/// # Errors
+/// Rejects malformed, oversized, misrouted, out-of-interest or unauthorized
+/// snapshots, and stale epochs/sequences. Deltas require a reliable channel.
+pub fn receive_peer_snapshot<T: serde::de::DeserializeOwned>(
+    wire: &str,
+    sender: u64,
+    scope: &PeerScope<'_>,
+    entity: &mut crate::simulation::EntityState<T>,
+) -> Result<(), PeerSnapshotError> {
+    if wire.len() > MAX_PEER_SNAPSHOT_BYTES {
+        return Err(PeerSnapshotError::TooLarge);
+    }
+    let update: Update<T> =
+        serde_json::from_str(wire).map_err(|_| PeerSnapshotError::InvalidWire)?;
+    if update.world_id != scope.world_id || update.entity_id != scope.entity_id {
+        return Err(PeerSnapshotError::WrongEntity);
+    }
+    if nearby(scope.entity_cell, scope.recipient_cell, scope.ring) != Ok(true) {
+        return Err(PeerSnapshotError::NotInterested);
+    }
+    let assignment = entity.assignment();
+    if assignment.simulator != Some(sender) {
+        return Err(PeerSnapshotError::NotSimulator);
+    }
+    if assignment.epoch != update.epoch {
+        return Err(PeerSnapshotError::WrongEpoch);
+    }
+    let Change::Snapshot { state } = update.change else {
+        return Err(PeerSnapshotError::DeltaUnsupported);
+    };
+    if !entity.update(sender, update.epoch, update.sequence, state) {
+        return Err(PeerSnapshotError::StaleSequence);
+    }
+    Ok(())
+}
+
+/// Host-authorized routing scope for one entity and one receiving runtime.
+/// The host must establish world membership and authenticate each peer.
+pub struct PeerScope<'a> {
+    pub world_id: &'a str,
+    pub entity_id: &'a str,
+    pub entity_cell: CellIndex,
+    pub recipient_cell: CellIndex,
+    pub ring: u8,
+}
+
+/// Encodes a complete state for an unreliable peer transport.
+///
+/// # Errors
+/// Rejects invalid identifiers, deltas, serialization errors or oversized
+/// snapshots.
+pub fn encode_peer_snapshot<T: Serialize>(update: &Update<T>) -> Result<String, PeerSnapshotError> {
+    if !valid_id(&update.world_id) || !valid_id(&update.entity_id) {
+        return Err(PeerSnapshotError::InvalidWire);
+    }
+    if !matches!(&update.change, Change::Snapshot { .. }) {
+        return Err(PeerSnapshotError::DeltaUnsupported);
+    }
+    let wire = serde_json::to_string(update).map_err(|_| PeerSnapshotError::InvalidWire)?;
+    if wire.len() > MAX_PEER_SNAPSHOT_BYTES {
+        return Err(PeerSnapshotError::TooLarge);
+    }
+    Ok(wire)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_snapshots_fence_replays_and_handoffs() {
+        use crate::simulation::{Assignment, EntityState};
+
+        let cell = "8928308280fffff".parse().unwrap();
+        let scope = PeerScope {
+            world_id: "world",
+            entity_id: "map-v1:2",
+            entity_cell: cell,
+            recipient_cell: cell,
+            ring: 0,
+        };
+        let mut entity = EntityState::new(
+            Assignment {
+                epoch: 2,
+                simulator: Some(10),
+            },
+            0_u8,
+        );
+        let mut update = Update {
+            world_id: "world".into(),
+            entity_id: "map-v1:2".into(),
+            epoch: 2,
+            sequence: 9_007_199_254_740_993,
+            change: Change::Snapshot { state: 7_u8 },
+        };
+        let wire = encode_peer_snapshot(&update).unwrap();
+        assert_eq!(
+            receive_peer_snapshot(&wire, 99, &scope, &mut entity),
+            Err(PeerSnapshotError::NotSimulator)
+        );
+        assert_eq!(receive_peer_snapshot(&wire, 10, &scope, &mut entity), Ok(()));
+        assert_eq!(entity.sequence(), Some(update.sequence));
+        assert_eq!(
+            receive_peer_snapshot(&wire, 10, &scope, &mut entity),
+            Err(PeerSnapshotError::StaleSequence)
+        );
+        entity.assign(
+            Assignment {
+                epoch: 3,
+                simulator: Some(20),
+            },
+            None,
+        );
+        assert_eq!(
+            receive_peer_snapshot(&wire, 20, &scope, &mut entity),
+            Err(PeerSnapshotError::WrongEpoch)
+        );
+        update.epoch = 3;
+        update.sequence = 0;
+        update.change = Change::Snapshot { state: 8 };
+        let wire = encode_peer_snapshot(&update).unwrap();
+        assert_eq!(
+            receive_peer_snapshot(&wire, 10, &scope, &mut entity),
+            Err(PeerSnapshotError::NotSimulator)
+        );
+        let distant = PeerScope {
+            recipient_cell: "89194ad14c3ffff".parse().unwrap(),
+            ..scope
+        };
+        assert_eq!(
+            receive_peer_snapshot(&wire, 20, &distant, &mut entity),
+            Err(PeerSnapshotError::NotInterested)
+        );
+        assert_eq!(
+            receive_peer_snapshot(&wire.replace("map-v1:2", "map-v1:3"), 20, &scope, &mut entity),
+            Err(PeerSnapshotError::WrongEntity)
+        );
+        assert_eq!(receive_peer_snapshot(&wire, 20, &scope, &mut entity), Ok(()));
+        assert_eq!(entity.snapshot(), &8);
+        assert_eq!(
+            receive_peer_snapshot(&" ".repeat(MAX_PEER_SNAPSHOT_BYTES + 1), 20, &scope, &mut entity),
+            Err(PeerSnapshotError::TooLarge)
+        );
+        update.change = Change::Delta {
+            base_sequence: 0,
+            state: 9,
+        };
+        assert_eq!(encode_peer_snapshot(&update), Err(PeerSnapshotError::DeltaUnsupported));
+        let delta = serde_json::to_string(&update).unwrap();
+        assert_eq!(
+            receive_peer_snapshot(&delta, 20, &scope, &mut entity),
+            Err(PeerSnapshotError::DeltaUnsupported)
+        );
+        assert_eq!(entity.snapshot(), &8);
+    }
 
     #[test]
     fn validates_wire_and_requires_the_exact_delta_base() {
