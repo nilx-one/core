@@ -19,7 +19,7 @@ What the current code does not do yet, and the target it moves to:
 
 | Area | Code today | Target (0x1 #98–#100) |
 | --- | --- | --- |
-| Hosted clients | At most one session of a Bond is active, so a browser that signs in while the chat is active starts inactive and asks. | Every hosted session is active while the hosted device is `active`. A hosted sign-in joins by authentication alone and sends no request. |
+| Hosted clients | Every hosted session is active while the hosted device holds the `active` key; a hosted sign-in joins by authentication alone and sends no request, except during a freeze, when it opens inactive. Any active hosted session answers a request, and one leaving or running out hands the request to another that stays. The switch moves `active_device` to the asking client's device and, back to hosted, activates every live hosted session. | The signing authority moves with the switch as well (see Signing authority). |
 | Sign-in with no active session | Active only on the device that holds the Bond's `active` key (`public_profiles.active_device`: `hosted` or `native:<id>`), see [Sessions](#sessions). Every Bond is `hosted` today, so nothing changes until a native device exists; the rule is in place before it does. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks once the key holder is active, or goes through `REC-REQ`. |
 | Activation freeze | Enforced for experience carry, independent parked-state mutations, migration proof/confirmation/commit, new Bond provisioning and new requests (see [The freeze](#the-freeze)). Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
 | Signing authority | An activation moves a session and no key. | The completing switch also moves signing authority by a transition the `active` device signs. The record is open in 0x1 `documents/17-protocol-constants-and-open-questions.md`; nothing here defines it. |
@@ -30,9 +30,9 @@ Each row is its own change. Until it lands, the sections below describe what the
 
 ## The rule
 
-A Bond's signed-in clients are product sessions. A session is **active** or **inactive** and nothing else. At most one session of a Bond is active, and only the active one acts for the Bond.
+A Bond's signed-in clients are product sessions. A session is **active** or **inactive** and nothing else. The hosted clients (the chat, the Mini App, the browser) are one client: every hosted session is active together while the hosted device holds the `active` key. A native device is a client of its own, and at most one native session is active. Only active sessions act for the Bond.
 
-- Signing in makes a session active only when the Bond has no live active session **and** the sign-in is on the device that holds the Bond's `active` key. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
+- A hosted sign-in is active when the hosted device holds the Bond's `active` key and no transfer is in flight: it joins the active hosted sessions and asks nobody. A native sign-in is active when its device holds the key and the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
 - A signed-in inactive session becomes active in one way: it asks, the active client agrees inside its own session, the active client uploads its data, the asking client fetches all of it and proves that, and only then Core switches.
 - Agreeing needs no second factor: no password again and no passkey. The two factors of a move between devices are the asking client's authentication (a password or a provider sign-in, none for a client that still holds the Bond's session) and this agreement on the active client.
 - There is no objection window, no other confirmation route and no recovery here. Recovery exists only through a BondChain (`REC-REQ`).
@@ -63,7 +63,7 @@ From the active client's approval until its request ends, the owner's activation
 - Independent parking uploads and acknowledgements, migration proof/confirmation/commit and new Bond provisioning cannot mutate frozen state. Request-bound sync and terminal switch operations remain allowed.
 - A request that is still `pending` freezes nothing.
 
-**The epoch.** `public_profiles.session_epoch` counts every change of a Bond's active client: a session that opens active, the switch, and the active client signing out. It never leaves the service. A request records the epoch it was made under, and the switch commits only while the Bond's epoch is still that one.
+**The epoch.** `public_profiles.session_epoch` counts every change of a Bond's active client: a session that opens active with no other active, the switch, and the last active session signing out. A hosted session joining or leaving while another stays active moves no device and does not count. It never leaves the service. A request records the epoch it was made under, and the switch commits only while the Bond's epoch is still that one.
 
 A store created before this change gains the columns when it is opened: each Bond's most recently opened session becomes its active one and the others stay signed in, inactive.
 

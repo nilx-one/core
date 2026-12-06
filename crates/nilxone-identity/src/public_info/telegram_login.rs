@@ -1485,9 +1485,10 @@ mod tests {
             .unwrap();
         assert!(
             repository
-                .open_session(
+                .open_session_for_test(
                     &web,
                     &"w".repeat(64),
+                    true,
                     "Telegram · Mini App",
                     "",
                     None,
@@ -1582,9 +1583,10 @@ mod tests {
         let web_token = "w".repeat(64);
         assert!(
             repository
-                .open_session(
+                .open_session_for_test(
                     &web,
                     &web_token,
+                    true,
                     "Telegram · Mini App",
                     "",
                     None,

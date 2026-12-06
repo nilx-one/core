@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS product_sessions (
     -- Where the client signed in from, coarse (`Kyiv, UA`), as the host read
     -- it from its edge. Shown to the owner's other clients; trusted for nothing.
     client_place TEXT NOT NULL DEFAULT '',
+    -- The device this client acts through: `hosted` for the chat, the Mini
+    -- App and the browser, which share one hosted device, or `native:<id>`.
+    device TEXT NOT NULL DEFAULT 'hosted' COLLATE BINARY CHECK (device = 'hosted'
+        OR (substr(device, 1, 7) = 'native:' AND length(device) BETWEEN 8 AND 71)),
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS product_sessions_by_owner ON product_sessions (issuer, subject);

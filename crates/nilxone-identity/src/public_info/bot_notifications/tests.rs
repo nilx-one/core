@@ -36,7 +36,16 @@ async fn sign_in(
         .await
         .unwrap();
     repository
-        .open_session(&owner, &token(name), label, "", None, NOW, NOW + DAY)
+        .open_session_for_test(
+            &owner,
+            &token(name),
+            name != "chat",
+            label,
+            "",
+            None,
+            NOW,
+            NOW + DAY,
+        )
         .await
         .unwrap()
 }
