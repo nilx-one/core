@@ -32,7 +32,44 @@ fn deserialize_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, 
     Ok(id)
 }
 
+/// Receiver decision after transport authentication. Only a missing base
+/// in the committed stream requests recovery; foreign or stale traffic does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveDecision {
+    Apply,
+    Ignore,
+    RequestSnapshot,
+}
+
 impl<T> Update<T> {
+    /// Classifies an authenticated update against the subscribed entity and
+    /// committed epoch. The host advances the cursor only after applying state.
+    #[must_use]
+    pub fn receive_decision(
+        &self,
+        world_id: &str,
+        entity_id: &str,
+        committed_epoch: u64,
+        last_applied: Option<(u64, u64)>,
+    ) -> ReceiveDecision {
+        if self.world_id != world_id
+            || self.entity_id != entity_id
+            || self.epoch != committed_epoch
+            || last_applied.is_some_and(|cursor| (self.epoch, self.sequence) <= cursor)
+        {
+            return ReceiveDecision::Ignore;
+        }
+
+        match &self.change {
+            Change::Snapshot { .. } => ReceiveDecision::Apply,
+            Change::Delta { base_sequence, .. } if *base_sequence >= self.sequence => {
+                ReceiveDecision::Ignore
+            }
+            Change::Delta { .. } if self.applies_to(last_applied) => ReceiveDecision::Apply,
+            Change::Delta { .. } => ReceiveDecision::RequestSnapshot,
+        }
+    }
+
     /// Checks the receiver's cursor for this world and entity, after the host
     /// has authenticated the sender and checked the committed epoch.
     #[must_use]
@@ -159,6 +196,51 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Update<u8>>(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn reconnect_requests_snapshot_only_for_a_missing_committed_base() {
+        let mut update = Update {
+            world_id: "world".to_owned(),
+            entity_id: "animal:1".to_owned(),
+            epoch: 2,
+            sequence: 5,
+            change: Change::Delta {
+                base_sequence: 4,
+                state: 9,
+            },
+        };
+        let decide =
+            |update: &Update<u8>, cursor| update.receive_decision("world", "animal:1", 2, cursor);
+        assert_eq!(decide(&update, None), ReceiveDecision::RequestSnapshot);
+        assert_eq!(
+            decide(&update, Some((2, 3))),
+            ReceiveDecision::RequestSnapshot
+        );
+        assert_eq!(decide(&update, Some((2, 4))), ReceiveDecision::Apply);
+        assert_eq!(decide(&update, Some((2, 5))), ReceiveDecision::Ignore);
+
+        update.epoch = 1;
+        assert_eq!(decide(&update, None), ReceiveDecision::Ignore);
+        update.epoch = 3;
+        assert_eq!(decide(&update, None), ReceiveDecision::Ignore);
+        update.epoch = 2;
+        update.entity_id = "animal:2".to_owned();
+        assert_eq!(decide(&update, None), ReceiveDecision::Ignore);
+        update.entity_id = "animal:1".to_owned();
+        update.world_id = "other".to_owned();
+        assert_eq!(decide(&update, None), ReceiveDecision::Ignore);
+        update.world_id = "world".to_owned();
+        update.change = Change::Delta {
+            base_sequence: 5,
+            state: 9,
+        };
+        assert_eq!(decide(&update, None), ReceiveDecision::Ignore);
+
+        update.change = Change::Snapshot { state: 9 };
+        assert_eq!(decide(&update, None), ReceiveDecision::Apply);
+        assert_eq!(decide(&update, Some((1, 99))), ReceiveDecision::Apply);
+        assert_eq!(decide(&update, Some((2, 5))), ReceiveDecision::Ignore);
     }
 
     #[test]
