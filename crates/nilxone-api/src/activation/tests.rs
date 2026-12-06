@@ -445,6 +445,13 @@ fn refusals_carry_stable_codes() {
         ActivationRefusal::from_code(&error.error.code),
         Some(ActivationRefusal::StepRefused)
     );
+    let frozen: ErrorEnvelope = pinned(include_str!(
+        "../../fixtures/activation/error_activation_frozen.json"
+    ));
+    assert_eq!(
+        ActivationRefusal::from_code(&frozen.error.code),
+        Some(ActivationRefusal::ActivationFrozen)
+    );
     assert_eq!(
         ActivationRefusal::AuthenticationRequired.code(),
         crate::error::PROVIDER_AUTHENTICATION_REQUIRED
@@ -467,6 +474,7 @@ fn refusals_carry_stable_codes() {
             ("invalid_sync_digest", 422),
             ("sync_incomplete", 409),
             ("parked_data_not_found", 404),
+            ("activation_frozen", 409),
         ]
     );
 }

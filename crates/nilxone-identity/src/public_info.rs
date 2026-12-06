@@ -56,6 +56,8 @@ pub enum PublicInfoError {
     InvalidSession,
     #[error("only the active client of a profile may change it")]
     SessionInactive,
+    #[error("the profile is moving to another client and cannot change until the transfer ends")]
+    ActivationFrozen,
     #[error("public information storage is unavailable")]
     Storage(#[from] sqlx::Error),
     #[error("Telegram session entropy is unavailable")]
@@ -341,15 +343,22 @@ impl PublicInfoRepository {
     /// Only the active client writes. `owner` must come from
     /// `restore_session`, and that session must be the active one in the
     /// same statement that writes; otherwise `SessionInactive`.
+    ///
+    /// Nobody writes while an activation is frozen: from the active client's
+    /// approval until its request ends, `ActivationFrozen`
+    /// (`docs/client-activation.md`). A request past its deadline no longer
+    /// freezes, whether or not a read has settled it yet.
     pub async fn publish_experience_carry(
         &self,
         owner: &AuthenticatedProfile,
         bond_xp: u64,
         avaia_xp: u64,
+        now: u64,
     ) -> Result<PublicProfile, PublicInfoError> {
         if bond_xp > MAX_CARRY_XP || avaia_xp > MAX_CARRY_XP {
             return Err(PublicInfoError::InvalidExperience);
         }
+        let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
         let session = owner
             .session
             .as_deref()
@@ -360,6 +369,10 @@ impl PublicInfoRepository {
                AND EXISTS (SELECT 1 FROM product_sessions s \
                   WHERE s.token_hash = ? AND s.issuer = public_profiles.issuer \
                     AND s.subject = public_profiles.subject AND s.active = 1) \
+               AND NOT EXISTS (SELECT 1 FROM product_activation_requests r \
+                  WHERE r.issuer = public_profiles.issuer \
+                    AND r.subject = public_profiles.subject \
+                    AND r.status IN ('approved', 'syncing') AND r.deadline > ?) \
              RETURNING profile_id, pub_dress, bond_xp, avaia_xp",
         )
         .bind(i64::try_from(bond_xp).map_err(|_| PublicInfoError::InvalidExperience)?)
@@ -368,6 +381,7 @@ impl PublicInfoRepository {
         .bind(&owner.subject)
         .bind(&owner.profile.profile_id)
         .bind(session)
+        .bind(now)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(row) = row {
@@ -382,10 +396,23 @@ impl PublicInfoRepository {
         .bind(&owner.profile.profile_id)
         .fetch_one(&self.pool)
         .await?;
-        Err(if profile_exists {
-            PublicInfoError::SessionInactive
+        if !profile_exists {
+            return Err(PublicInfoError::ProfileGone);
+        }
+        // Only the active session can be frozen out: any other is inactive.
+        let active = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM product_sessions \
+             WHERE token_hash = ? AND issuer = ? AND subject = ? AND active = 1)",
+        )
+        .bind(session)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .fetch_one(&self.pool)
+        .await?;
+        Err(if active {
+            PublicInfoError::ActivationFrozen
         } else {
-            PublicInfoError::ProfileGone
+            PublicInfoError::SessionInactive
         })
     }
 

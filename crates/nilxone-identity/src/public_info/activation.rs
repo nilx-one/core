@@ -606,6 +606,15 @@ async fn request(
         let shown = (ActivationRole::Requester, own);
         return state_with(connection, &session, now, Some(shown)).await;
     }
+    // An approved or syncing request is a transfer in flight and freezes the
+    // owner: nobody may supersede it. A request that is still pending
+    // freezes nothing and is superseded as before.
+    if open
+        .as_ref()
+        .is_some_and(|other| other.status != ActivationStatus::Pending)
+    {
+        return Err(ActivationRefusal::ActivationFrozen.into());
+    }
     let (approver, approver_label) = sqlx::query_as::<_, (String, String)>(
         "SELECT token_hash, client_label FROM product_sessions \
          WHERE issuer = ? AND subject = ? AND active = 1 AND expires_at > ?",
