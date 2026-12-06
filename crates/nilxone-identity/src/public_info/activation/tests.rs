@@ -2254,7 +2254,11 @@ async fn requester_expiry_settles_freeze_on_write() {
         .approve_activation(&telegram, &id, NOW)
         .await
         .unwrap();
-    assert!(write_outcome(&repository, &telegram, NOW + 10).await.is_ok());
+    assert!(
+        write_outcome(&repository, &telegram, NOW + 10)
+            .await
+            .is_ok()
+    );
     assert_eq!(status_of(&repository, &id).await, "expired");
 }
 
@@ -2291,5 +2295,8 @@ async fn independent_parking_mutations_are_frozen() {
         ),
         ActivationRefusal::ActivationFrozen
     );
-    assert_eq!(fetch_parked(&repository, &telegram, 8, NOW).await, b"original");
+    assert_eq!(
+        fetch_parked(&repository, &telegram, 8, NOW).await,
+        b"original"
+    );
 }

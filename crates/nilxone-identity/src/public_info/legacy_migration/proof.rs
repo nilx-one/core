@@ -190,7 +190,9 @@ impl LegacyBondMigrationRepository {
         let subject: Option<String> = intent.try_get("verified_subject")?;
         let auth_time: Option<i64> = intent.try_get("verified_auth_time")?;
         if issuer.as_deref() != Some(ISSUER)
-            || subject.as_deref().is_none_or(|s| s.is_empty() || s.len() > 255)
+            || subject
+                .as_deref()
+                .is_none_or(|s| s.is_empty() || s.len() > 255)
             || auth_time.is_none_or(|t| t < earliest || t > now_i64)
         {
             return Err(LegacyMigrationError::InvalidAisProof);
