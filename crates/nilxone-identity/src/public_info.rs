@@ -25,6 +25,7 @@ mod activation;
 mod bot_admin;
 mod bot_notifications;
 mod bot_speech;
+mod device_transition;
 mod hosted_action;
 mod legacy_migration;
 mod telegram_login;
@@ -36,6 +37,9 @@ pub use telegram_login::{
 
 pub use activation::ActivationError;
 pub use bot_notifications::{NOTIFICATION_TTL_SECONDS, NewBotNotification};
+pub use device_transition::{
+    AuthorityDown, DeviceTransition, NoSigningAuthority, TransitionSignatures, TransitionSigner,
+};
 pub use legacy_migration::{
     BoundLegacyBond, LegacyBondMigrationRepository, LegacyMigrationAttached, LegacyMigrationError,
     LegacyMigrationProofRecorded, LegacyMigrationStarted, ProvisionError, ProvisionedBond,
@@ -154,6 +158,7 @@ pub struct PublicInfoFinished {
 #[derive(Clone)]
 pub struct PublicInfoRepository {
     pool: SqlitePool,
+    transitions: std::sync::Arc<dyn TransitionSigner>,
 }
 
 impl PublicInfoRepository {
@@ -191,7 +196,18 @@ impl PublicInfoRepository {
         sqlx::raw_sql(include_str!("../public_info_notifications.sql"))
             .execute(&pool)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            transitions: std::sync::Arc::new(NoSigningAuthority),
+        })
+    }
+
+    /// Connect the signing authority that signs the transition of a
+    /// completing activation. Without one, transitions are recorded unsigned.
+    #[must_use]
+    pub fn with_transition_signer(mut self, signer: std::sync::Arc<dyn TransitionSigner>) -> Self {
+        self.transitions = signer;
+        self
     }
 
     /// Read the current Bond's configured Avaia and server wallet under the

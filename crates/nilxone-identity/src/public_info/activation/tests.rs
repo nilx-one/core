@@ -8,7 +8,10 @@ use nilxone_api::activation::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-use super::{super::PublicInfoError, *};
+use super::{
+    super::{AuthorityDown, DeviceTransition, PublicInfoError, TransitionSignatures},
+    *,
+};
 use crate::aiaiaiai_sign_in::VerifiedSignIn;
 
 const ISSUER: &str = "https://auth.aiaiaiai.org";
@@ -2742,4 +2745,98 @@ async fn an_approver_that_ran_out_is_replaced_by_a_live_hosted_session() {
         .approve_activation(&token("telegram-web"), &id, NOW + 101)
         .await
         .unwrap();
+}
+
+/// The test double of the signing authority: both devices sign the record's
+/// digest bytes, and every call is kept.
+struct RecordingAuthority {
+    seen: std::sync::Mutex<Vec<DeviceTransition>>,
+    down: bool,
+}
+
+impl TransitionSigner for RecordingAuthority {
+    fn sign(
+        &self,
+        transition: &DeviceTransition,
+    ) -> Result<Option<TransitionSignatures>, AuthorityDown> {
+        if self.down {
+            return Err(AuthorityDown);
+        }
+        self.seen.lock().unwrap().push(transition.clone());
+        Ok(Some(TransitionSignatures {
+            sig_prev: vec![1; 4],
+            sig_next: vec![2; 4],
+        }))
+    }
+}
+
+async fn run_handoff_to_phone(repository: &PublicInfoRepository, now: u64) -> Result<(), String> {
+    let (web, phone) = (token("telegram-web"), token("phone"));
+    let id = ask(repository, &phone, now).await;
+    repository.approve_activation(&web, &id, now).await.unwrap();
+    upload(repository, &web, &id, &payload(10), now).await;
+    let fetched = download(repository, &phone, &id, 10, now + 1).await;
+    repository
+        .complete_activation(&phone, &id, &sync_digest(&fetched), now + 1)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
+async fn transition_rows(
+    repository: &PublicInfoRepository,
+) -> Vec<(i64, String, String, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    sqlx::query_as(
+        "SELECT seq, prev_device, next_device, sig_prev, sig_next \
+         FROM product_device_transitions ORDER BY seq",
+    )
+    .fetch_all(&repository.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_completing_switch_commits_a_signed_transition() {
+    let authority = std::sync::Arc::new(RecordingAuthority {
+        seen: std::sync::Mutex::new(Vec::new()),
+        down: false,
+    });
+    let repository = bond_with_two_hosted_clients_and_a_phone()
+        .await
+        .with_transition_signer(authority.clone());
+    run_handoff_to_phone(&repository, NOW).await.unwrap();
+    let rows = transition_rows(&repository).await;
+    assert_eq!(rows.len(), 1);
+    let (seq, prev, next, sig_prev, sig_next) = &rows[0];
+    assert_eq!((*seq, prev.as_str()), (1, "hosted"));
+    assert!(next.starts_with("native:"));
+    assert_eq!(sig_prev.as_deref(), Some(&[1u8; 4][..]));
+    assert_eq!(sig_next.as_deref(), Some(&[2u8; 4][..]));
+    let seen = authority.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].seq, 1);
+    assert_eq!(seen[0].activation_digest.len(), 64);
+}
+
+#[tokio::test]
+async fn without_a_signing_authority_the_transition_is_recorded_unsigned() {
+    let repository = bond_with_two_hosted_clients_and_a_phone().await;
+    run_handoff_to_phone(&repository, NOW).await.unwrap();
+    let rows = transition_rows(&repository).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].3.as_ref(), rows[0].4.as_ref()), (None, None));
+}
+
+#[tokio::test]
+async fn a_down_authority_rolls_the_switch_back() {
+    let repository = bond_with_two_hosted_clients_and_a_phone()
+        .await
+        .with_transition_signer(std::sync::Arc::new(RecordingAuthority {
+            seen: std::sync::Mutex::new(Vec::new()),
+            down: true,
+        }));
+    assert!(run_handoff_to_phone(&repository, NOW).await.is_err());
+    assert!(transition_rows(&repository).await.is_empty());
+    // Nothing moved: the key is still on the hosted device.
+    assert_eq!(active_device(&repository).await, "hosted");
 }
