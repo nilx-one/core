@@ -111,6 +111,11 @@ impl LegacyBondMigrationRepository {
         if started_at > now_i64 || expires_at <= now_i64 {
             return Err(LegacyMigrationError::ExpiredConfirmation);
         }
+        if super::super::activation::is_frozen(&mut tx, &proof.issuer, &proof.subject, now_i64)
+            .await?
+        {
+            return Err(LegacyMigrationError::ActivationFrozen);
+        }
         let updated = sqlx::query(
             "UPDATE legacy_bond_migration_intents \
              SET verified_issuer = ?, verified_subject = ?, verified_auth_time = ? \
@@ -185,10 +190,15 @@ impl LegacyBondMigrationRepository {
         let subject: Option<String> = intent.try_get("verified_subject")?;
         let auth_time: Option<i64> = intent.try_get("verified_auth_time")?;
         if issuer.as_deref() != Some(ISSUER)
-            || subject.is_none_or(|s| s.is_empty() || s.len() > 255)
+            || subject.as_deref().is_none_or(|s| s.is_empty() || s.len() > 255)
             || auth_time.is_none_or(|t| t < earliest || t > now_i64)
         {
             return Err(LegacyMigrationError::InvalidAisProof);
+        }
+        if let (Some(issuer), Some(subject)) = (issuer.as_deref(), subject.as_deref())
+            && super::super::activation::is_frozen(&mut tx, issuer, subject, now_i64).await?
+        {
+            return Err(LegacyMigrationError::ActivationFrozen);
         }
         let updated = sqlx::query(
             "UPDATE legacy_bond_migration_intents \

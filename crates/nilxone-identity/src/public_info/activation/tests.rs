@@ -2241,3 +2241,55 @@ async fn signing_in_during_a_freeze_neither_asks_nor_takes_over() {
         .unwrap();
     assert_eq!(asked.state, ClientState::ActivationPending);
 }
+
+#[tokio::test]
+async fn requester_expiry_settles_freeze_on_write() {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, 10).await);
+    let telegram = token("telegram");
+    let browser = token("browser");
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert!(write_outcome(&repository, &telegram, NOW + 10).await.is_ok());
+    assert_eq!(status_of(&repository, &id).await, "expired");
+}
+
+#[tokio::test]
+async fn independent_parking_mutations_are_frozen() {
+    let (repository, telegram, browser) = pair().await;
+    park(&repository, &telegram, b"original", NOW).await;
+    let id = ask(&repository, &browser, NOW).await;
+    repository
+        .approve_activation(&telegram, &id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(
+            repository
+                .park_part(
+                    &telegram,
+                    UploadPartQuery {
+                        offset: 0,
+                        total_bytes: 3,
+                    },
+                    b"new",
+                    NOW,
+                )
+                .await
+        ),
+        ActivationRefusal::ActivationFrozen
+    );
+    assert_eq!(
+        refused(
+            repository
+                .acknowledge_parked(&telegram, &sync_digest(b"original"), NOW)
+                .await
+        ),
+        ActivationRefusal::ActivationFrozen
+    );
+    assert_eq!(fetch_parked(&repository, &telegram, 8, NOW).await, b"original");
+}

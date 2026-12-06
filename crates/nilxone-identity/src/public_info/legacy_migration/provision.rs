@@ -67,7 +67,7 @@ impl LegacyBondMigrationRepository {
     ) -> Result<ProvisionedBond, ProvisionError> {
         let now_i64 = i64::try_from(now).map_err(|_| LegacyMigrationError::InvalidTransaction)?;
         let mut tx = self.repository.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let profile = sqlx::query("SELECT pub_dress FROM public_profiles WHERE profile_id = ?")
+        let profile = sqlx::query("SELECT pub_dress, issuer, subject FROM public_profiles WHERE profile_id = ?")
             .bind(profile_id)
             .fetch_optional(&mut *tx)
             .await?
@@ -92,6 +92,11 @@ impl LegacyBondMigrationRepository {
             });
         }
 
+        let issuer: String = profile.try_get("issuer")?;
+        let subject: String = profile.try_get("subject")?;
+        if super::super::activation::is_frozen(&mut tx, &issuer, &subject, now_i64).await? {
+            return Err(LegacyMigrationError::ActivationFrozen.into());
+        }
         let pub_dress = claimed
             .as_deref()
             .and_then(|value| PubDress::from_str(value).ok())

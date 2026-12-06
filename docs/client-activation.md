@@ -21,7 +21,7 @@ What the current code does not do yet, and the target it moves to:
 | --- | --- | --- |
 | Hosted clients | At most one session of a Bond is active, so a browser that signs in while the chat is active starts inactive and asks. | Every hosted session is active while the hosted device is `active`. A hosted sign-in joins by authentication alone and sends no request. |
 | Sign-in with no active session | The next sign-in is active. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks, or goes through `REC-REQ`. |
-| Activation freeze | Enforced for the experience carry write and for new requests (see [The freeze](#the-freeze)). The other product writes, the legacy migration proof and commit, do not check it yet. Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
+| Activation freeze | Enforced for experience carry, independent parked-state mutations, migration proof/confirmation/commit, new Bond provisioning and new requests (see [The freeze](#the-freeze)). Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
 | Signing authority | An activation moves a session and no key. | The completing switch also moves signing authority by a transition the `active` device signs. The record is open in 0x1 `documents/17-protocol-constants-and-open-questions.md`; nothing here defines it. |
 | Hosted state | A client without device state is parked data (`requester_keeps_state = 0`, `approver_keeps_state = 0`). | The hosted store is the hosted device's state, kept per Bond. Parked data is a transitional device-state copy and is retired once the hosted store holds that state. |
 | Concurrent hosted actions | Not defined. | One order per Bond, and each explicit action signed at most once. The conflict rules are open in 0x1. |
@@ -49,7 +49,7 @@ A Bond's signed-in clients are product sessions. A session is **active** or **in
 - `close_session(token_hash, now)` is sign-out. It ends the session's part in an open request: the asking client leaving cancels it, the active client leaving interrupts it. When the active client signs out, the Bond has no active client until the next sign-in.
 - `restore_session` restores inactive sessions too. An inactive session identifies its owner and may read.
 
-**The write boundary.** `publish_experience_carry` writes only for an owner restored from a session that is active, checked in the same statement that writes. Anything else is `PublicInfoError::SessionInactive`, which a host answers as `session_inactive` (HTTP 403). The result of a sign-in callback has no session and cannot write. Every later Bond write on the product store follows the same rule.
+**The write boundary.** `publish_experience_carry` writes only for an owner restored from a session that is active, checked in the same transaction that writes. Anything else is `PublicInfoError::SessionInactive`, which a host answers as `session_inactive` (HTTP 403). The result of a sign-in callback has no session and cannot write. Every later Bond write on the product store follows the same rule.
 
 ### The freeze
 
@@ -57,7 +57,8 @@ From the active client's approval until its request ends, the owner's activation
 
 - `publish_experience_carry(owner, bond_xp, avaia_xp, now)` writes nothing and answers `PublicInfoError::ActivationFrozen` for the active session; an inactive session is still `SessionInactive`. A host answers `activation_frozen` (HTTP 409).
 - A session that signs in during the freeze opens inactive and does not ask, so it cannot supersede the transfer. A request by hand is refused with `activation_frozen`.
-- A step that ran out stops freezing at its deadline, whether or not a read has settled the request yet, so an abandoned transfer cannot freeze the owner for good. Every way a request ends (`declined`, `objected`, `cancelled`, `expired`, `interrupted`) lifts the freeze at once; `completed` hands activity to the asking client.
+- Independent writes settle the request in their write transaction using the same epoch, session-liveness and deadline rules as activation steps. An abandoned transfer cannot freeze the owner for good. Every way a request ends (`declined`, `objected`, `cancelled`, `expired`, `interrupted`) lifts the freeze at once; `completed` hands activity to the asking client.
+- Independent parking uploads and acknowledgements, migration proof/confirmation/commit and new Bond provisioning cannot mutate frozen state. Request-bound sync and terminal switch operations remain allowed.
 - A request that is still `pending` freezes nothing.
 
 **The epoch.** `public_profiles.session_epoch` counts every change of a Bond's active client: a session that opens active, the switch, and the active client signing out. It never leaves the service. A request records the epoch it was made under, and the switch commits only while the Bond's epoch is still that one.
@@ -270,7 +271,7 @@ Clients read answers through Core, in the Wasm and UniFFI bindings alike:
 - Every row of the table in [Alignment with the hosted device model](#alignment-with-the-hosted-device-model) is a gap between this code and the decided model.
 - Core does not notify the active client. A Telegram message, if a host sends one, is a pointer to open the client and carries no decision.
 - The data rests in the product store, unencrypted by Core, for as long as its request is open, at most the deadlines above. WAL frames written before a checkpoint may hold it a little longer.
-- The write boundary checks that the session is active. That the active client stops acting during its own handoff is `may_act`, which the client follows; the store refuses such a write only through the activation freeze, and only for the experience carry write; the other product writes are follow-ups.
+- The write boundary checks that the session is active. That the active client stops acting during its own handoff is `may_act`, which the client follows; the product store enforces the freeze at the independent write boundaries described above. The future signing port must enforce it as well.
 
 ## Verification
 
