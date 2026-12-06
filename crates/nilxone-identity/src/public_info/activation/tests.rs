@@ -2188,9 +2188,11 @@ async fn a_lapsed_step_no_longer_freezes_before_any_read_settles_it() {
         Err(PublicInfoError::ActivationFrozen)
     ));
     // At the exact deadline the freeze has ended, without a prior read.
-    assert!(write_outcome(&repository, &telegram, NOW + UPLOAD_SECONDS)
-        .await
-        .is_ok());
+    assert!(
+        write_outcome(&repository, &telegram, NOW + UPLOAD_SECONDS)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
