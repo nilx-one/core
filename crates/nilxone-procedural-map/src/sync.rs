@@ -210,9 +210,8 @@ mod tests {
                 state: 9,
             },
         };
-        let decide = |update: &Update<u8>, cursor| {
-            update.receive_decision("world", "animal:1", 2, cursor)
-        };
+        let decide =
+            |update: &Update<u8>, cursor| update.receive_decision("world", "animal:1", 2, cursor);
         assert_eq!(decide(&update, None), ReceiveDecision::RequestSnapshot);
         assert_eq!(
             decide(&update, Some((2, 3))),
