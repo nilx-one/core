@@ -177,6 +177,7 @@ impl PublicInfoRepository {
             .await?;
         add_request_data_kind(&pool).await?;
         add_sign_in_places(&pool).await?;
+        add_active_device(&pool).await?;
         cancel_stateless_requests(&pool).await?;
         widen_bot_notifications(&pool).await?;
         sqlx::raw_sql(include_str!("../public_info_notifications.sql"))
@@ -432,6 +433,10 @@ impl PublicInfoRepository {
     /// same transaction: the active client is told of the attempt and has
     /// `RESPOND_SECONDS` to answer (`docs/client-activation.md`). The hourly
     /// request limit never refuses the sign-in itself.
+    ///
+    /// This is a session of the hosted device (`HOSTED_DEVICE`): it can
+    /// become the active client only while the hosted device holds the
+    /// Bond's `active` key.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_session(
         &self,
@@ -443,9 +448,45 @@ impl PublicInfoRepository {
         now: u64,
         expires_at: u64,
     ) -> Result<bool, PublicInfoError> {
+        self.open_session_on_device(
+            owner,
+            token_hash,
+            nilxone_api::activation::HOSTED_DEVICE,
+            client_label,
+            client_place,
+            supersede_token_hash,
+            now,
+            expires_at,
+        )
+        .await
+    }
+
+    /// [`Self::open_session`] for a client on `device`, `hosted` or
+    /// `native:<id>` (`nilxone_api::activation::is_device_id`).
+    ///
+    /// Having no active session never means having no `active` key: when
+    /// every session of the Bond ended, the key stays on the device that
+    /// holds it. A sign-in is therefore the active client only when no other
+    /// session is active **and** `device` is the one that holds the key.
+    /// Anywhere else it opens inactive, whatever the password or provider
+    /// proof, and takes activity only through an activation the active device
+    /// confirms, or through `REC-REQ` (`docs/client-activation.md`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_session_on_device(
+        &self,
+        owner: &AuthenticatedProfile,
+        token_hash: &str,
+        device: &str,
+        client_label: &str,
+        client_place: &str,
+        supersede_token_hash: Option<&str>,
+        now: u64,
+        expires_at: u64,
+    ) -> Result<bool, PublicInfoError> {
         let now = i64::try_from(now).map_err(|_| PublicInfoError::InvalidSession)?;
         let expires_at = i64::try_from(expires_at).map_err(|_| PublicInfoError::InvalidSession)?;
         if expires_at <= now
+            || !nilxone_api::activation::is_device_id(device)
             || !nilxone_api::activation::is_client_label(client_label)
             || !nilxone_api::activation::is_client_place(client_place)
         {
@@ -457,6 +498,7 @@ impl PublicInfoRepository {
             owner,
             &NewSession {
                 token_hash,
+                device,
                 client_label,
                 client_place,
                 asks: true,
@@ -613,6 +655,8 @@ impl PublicInfoRepository {
 /// The session [`open_session_in`] opens.
 struct NewSession<'a> {
     token_hash: &'a str,
+    /// The device the client runs on: `hosted` or `native:<id>`.
+    device: &'a str,
     client_label: &'a str,
     client_place: &'a str,
     /// Whether opening inactive asks the active client at once. The
@@ -657,7 +701,20 @@ async fn open_session_in(
     .bind(&owner.subject)
     .fetch_one(&mut *transaction)
     .await?;
-    let active = !another_is_active;
+    // No active session does not mean no `active` key: only the device that
+    // holds it may open the active session.
+    let holds_key = sqlx::query_scalar::<_, bool>(
+        "SELECT active_device = ? FROM public_profiles \
+         WHERE issuer = ? AND subject = ? AND profile_id = ?",
+    )
+    .bind(new.device)
+    .bind(&owner.issuer)
+    .bind(&owner.subject)
+    .bind(&owner.profile.profile_id)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .unwrap_or(false);
+    let active = !another_is_active && holds_key;
     // The profile is re-read inside the insert: a session is never
     // opened for a binding that no longer exists.
     let opened = sqlx::query(
@@ -774,6 +831,30 @@ async fn add_sign_in_places(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *migration)
             .await?;
         }
+    }
+    migration.commit().await
+}
+
+/// Brings a store created before a Bond named the device that holds its
+/// `active` key up to the current shape: every earlier Bond is served by the
+/// hosted device.
+async fn add_active_device(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut migration = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let present = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('public_profiles') \
+         WHERE name = 'active_device')",
+    )
+    .fetch_one(&mut *migration)
+    .await?;
+    if !present {
+        sqlx::query(
+            "ALTER TABLE public_profiles ADD COLUMN active_device TEXT NOT NULL \
+             DEFAULT 'hosted' COLLATE BINARY CHECK (active_device = 'hosted' \
+             OR (substr(active_device, 1, 7) = 'native:' \
+                 AND length(active_device) BETWEEN 8 AND 71))",
+        )
+        .execute(&mut *migration)
+        .await?;
     }
     migration.commit().await
 }

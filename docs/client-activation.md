@@ -20,7 +20,7 @@ What the current code does not do yet, and the target it moves to:
 | Area | Code today | Target (0x1 #98–#100) |
 | --- | --- | --- |
 | Hosted clients | At most one session of a Bond is active, so a browser that signs in while the chat is active starts inactive and asks. | Every hosted session is active while the hosted device is `active`. A hosted sign-in joins by authentication alone and sends no request. |
-| Sign-in with no active session | The next sign-in is active. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks, or goes through `REC-REQ`. |
+| Sign-in with no active session | Active only on the device that holds the Bond's `active` key (`public_profiles.active_device`: `hosted` or `native:<id>`), see [Sessions](#sessions). Every Bond is `hosted` today, so nothing changes until a native device exists; the rule is in place before it does. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks once the key holder is active, or goes through `REC-REQ`. |
 | Activation freeze | Enforced for experience carry, independent parked-state mutations, migration proof/confirmation/commit, new Bond provisioning and new requests (see [The freeze](#the-freeze)). Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
 | Signing authority | An activation moves a session and no key. | The completing switch also moves signing authority by a transition the `active` device signs. The record is open in 0x1 `documents/17-protocol-constants-and-open-questions.md`; nothing here defines it. |
 | Hosted state | A client without device state is parked data (`requester_keeps_state = 0`, `approver_keeps_state = 0`). | The hosted store is the hosted device's state, kept per Bond. Parked data is a transitional device-state copy and is retired once the hosted store holds that state. |
@@ -32,7 +32,7 @@ Each row is its own change. Until it lands, the sections below describe what the
 
 A Bond's signed-in clients are product sessions. A session is **active** or **inactive** and nothing else. At most one session of a Bond is active, and only the active one acts for the Bond.
 
-- Signing in makes a session active only when the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
+- Signing in makes a session active only when the Bond has no live active session **and** the sign-in is on the device that holds the Bond's `active` key. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
 - A signed-in inactive session becomes active in one way: it asks, the active client agrees inside its own session, the active client uploads its data, the asking client fetches all of it and proves that, and only then Core switches.
 - Agreeing needs no second factor: no password again and no passkey. The two factors of a move between devices are the asking client's authentication (a password or a provider sign-in, none for a client that still holds the Bond's session) and this agreement on the active client.
 - There is no objection window, no other confirmation route and no recovery here. Recovery exists only through a BondChain (`REC-REQ`).
@@ -40,7 +40,9 @@ A Bond's signed-in clients are product sessions. A session is **active** or **in
 
 ## Sessions
 
-`PublicInfoRepository::open_session(owner, token_hash, client_label, client_place, supersede_token_hash, now, expires_at)` returns whether the session is the active client.
+`PublicInfoRepository::open_session(owner, token_hash, client_label, client_place, supersede_token_hash, now, expires_at)` returns whether the session is the active client. It opens a session of the hosted device. `open_session_on_device(owner, token_hash, device, …)` names the device, `hosted` or `native:<id>` (`nilxone_api::activation::is_device_id`); no native client calls it yet.
+
+No active session never means no `active` key. When every session of a Bond ends, the key stays on the device that holds it, and so does the authority to sign. A password or a provider sign-in on any other device opens an inactive session and shows `sign_in_required`; it takes activity only through an activation the key holder confirms once it is active again, or through `REC-REQ`. Changing which device holds the key is the signing-authority transition, which nothing here does.
 
 - `client_label` names the device and host to the Bond's other clients, such as `iPhone · Telegram`: at most 80 bytes, no control characters. The host derives it; Core only stores it.
 - `client_place` is where the client signed in from, coarse, such as `Kyiv, UA`: the same bounds, empty when unknown. The host reads it from its edge's location headers (city and country); Core stores it and shows it to the owner's other clients, and trusts it for nothing.
@@ -84,7 +86,7 @@ An inactive session asks with `request_activation`. The request binds the asking
 
 - A Bond has at most one open request. A request by another inactive session supersedes it while it is still `pending`. Once the active client agreed, the transfer is frozen and no other request is accepted: `activation_frozen`.
 - The asking session asking again while its own request is open gets that same request. A reloaded page resumes; it does not ask twice.
-- When nobody is active, there is nobody to ask: `no_active_client`. The inactive session shows `sign_in_required`, and the next sign-in is active.
+- When nobody is active, there is nobody to ask: `no_active_client`. The inactive session shows `sign_in_required`, and the next sign-in on the device that holds the `active` key is active.
 - There is no background sweep. Every read and every step first applies what is due on the request: a lapsed deadline, a session that is gone, an epoch that moved on.
 - A second approve, decline, cancel or complete answers what the first one did.
 
