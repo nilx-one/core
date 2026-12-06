@@ -5,6 +5,7 @@
 
 pub mod activity_zones;
 pub mod patrol;
+pub mod runtime;
 pub mod simulation;
 pub mod sync;
 
