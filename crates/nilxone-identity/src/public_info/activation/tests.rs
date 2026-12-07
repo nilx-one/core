@@ -66,12 +66,12 @@ async fn sign_in(
         .unwrap()
 }
 
-/// One Bond with Telegram active and a browser signed in after it.
+/// One Bond with a native client active and a browser signed in after it.
 async fn pair() -> (PublicInfoRepository, String, String) {
     let repository = repository().await;
-    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(sign_in(&repository, "bond", "mobile", TELEGRAM, NOW, DAY).await);
     assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, DAY).await);
-    (repository, token("telegram"), token("browser"))
+    (repository, token("mobile"), token("browser"))
 }
 
 async fn state(repository: &PublicInfoRepository, token: &str, now: u64) -> ActivationState {
@@ -936,9 +936,9 @@ async fn the_active_client_leaving_interrupts_and_leaves_nobody_active() {
 async fn a_session_running_out_ends_its_part_in_a_request() {
     // The active client's session runs out while it is asked.
     let repository = repository().await;
-    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, 1_000).await);
+    assert!(sign_in(&repository, "bond", "mobile", TELEGRAM, NOW, 1_000).await);
     assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, DAY).await);
-    let (telegram, browser) = (token("telegram"), token("browser"));
+    let (telegram, browser) = (token("mobile"), token("browser"));
     let id = ask(&repository, &browser, NOW + 950).await;
     repository
         .approve_activation(&telegram, &id, NOW + 960)
@@ -953,22 +953,31 @@ async fn a_session_running_out_ends_its_part_in_a_request() {
     );
     // An expired session is not an active client: the next sign-in on the
     // device that holds the key is.
-    assert!(
-        sign_in(
-            &repository,
-            "bond",
-            "telegram-2",
-            "Pixel · Chrome",
-            NOW + 1_001,
-            DAY
-        )
+    let owner = repository
+        .restore_session(&browser, NOW + 1_001)
         .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        repository
+            .open_session_on_device(
+                &owner,
+                &token("mobile-2"),
+                "native:mobile",
+                "Pixel · Chrome",
+                "",
+                None,
+                NOW + 1_001,
+                NOW + 1_001 + DAY,
+            )
+            .await
+            .unwrap()
     );
-    assert_eq!(active_clients(&repository).await, [token("telegram-2")]);
+    assert_eq!(active_clients(&repository).await, [token("mobile-2")]);
 
     // The asking client's session runs out while its data waits.
     let repository = self::repository().await;
-    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(sign_in(&repository, "bond", "mobile", TELEGRAM, NOW, DAY).await);
     assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, 1_000).await);
     let id = uploaded(&repository, &telegram, &browser, &payload(9), NOW + 950).await;
     let released = state(&repository, &telegram, NOW + 1_000).await;
@@ -1325,10 +1334,14 @@ async fn signing_in_again_on_the_same_client_keeps_its_place() {
         let (repository, owner) = (&repository, &owner);
         async move {
             repository
-                .open_session_for_test(
+                .open_session_on_device(
                     owner,
                     &token(name),
-                    name.starts_with("browser"),
+                    if name.starts_with("browser") {
+                        "native:browser"
+                    } else {
+                        "native:mobile"
+                    },
                     label,
                     "",
                     previous.as_deref(),
@@ -1342,15 +1355,15 @@ async fn signing_in_again_on_the_same_client_keeps_its_place() {
 
     // The active client signs in again: its old session is closed first, so
     // it is still the active one.
-    assert!(open("telegram-2", TELEGRAM, Some(telegram.clone())).await);
-    assert_eq!(active_clients(&repository).await, [token("telegram-2")]);
+    assert!(open("mobile-2", TELEGRAM, Some(telegram.clone())).await);
+    assert_eq!(active_clients(&repository).await, [token("mobile-2")]);
     assert_eq!(
         refused(repository.activation_state(&telegram, NOW + 1).await),
         ActivationRefusal::AuthenticationRequired
     );
     // An inactive client signing in again stays inactive.
     assert!(!open("browser-2", BROWSER, Some(browser.clone())).await);
-    assert_eq!(active_clients(&repository).await, [token("telegram-2")]);
+    assert_eq!(active_clients(&repository).await, [token("mobile-2")]);
     assert_eq!(
         count(&repository, "SELECT COUNT(*) FROM product_sessions").await,
         2
@@ -1472,9 +1485,11 @@ async fn a_store_from_before_activation_keeps_every_session_and_one_active() {
     );
     // The upgraded store runs a handoff like a new one.
     let (newer, older) = (token("newer"), token("older"));
-    let id = uploaded(&repository, &newer, &older, b"world", NOW + 60).await;
+    // Every session of the earlier store is hosted, so its agreement is the
+    // switch.
+    let id = ask(&repository, &older, NOW + 60).await;
     repository
-        .complete_activation(&older, &id, &sync_digest(b"world"), NOW + 61)
+        .approve_activation(&newer, &id, NOW + 61)
         .await
         .unwrap();
     assert!(can_write(&repository, &older, NOW + 61).await);
@@ -2389,9 +2404,9 @@ async fn signing_out_of_the_key_device_leaves_the_key_where_it_is() {
 #[tokio::test]
 async fn requester_expiry_settles_freeze_on_write() {
     let repository = repository().await;
-    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(sign_in(&repository, "bond", "mobile", TELEGRAM, NOW, DAY).await);
     assert!(!sign_in(&repository, "bond", "browser", BROWSER, NOW, 10).await);
-    let telegram = token("telegram");
+    let telegram = token("mobile");
     let browser = token("browser");
     let id = ask(&repository, &browser, NOW).await;
     repository
@@ -2644,15 +2659,9 @@ async fn any_hosted_session_answers_and_the_key_moves_with_the_switch() {
             Some(id.clone())
         );
     }
+    // A hosted session keeps no state of its own: its agreement is the switch.
     repository.approve_activation(&web, &id, NOW).await.unwrap();
-    let data = payload(10);
-    let answer = upload(&repository, &web, &id, &data, NOW).await;
-    assert_eq!(answer.request.unwrap().status, ActivationStatus::Syncing);
-    let fetched = download(&repository, &phone, &id, 10, NOW + 1).await;
-    repository
-        .complete_activation(&phone, &id, &sync_digest(&fetched), NOW + 1)
-        .await
-        .unwrap();
+    assert_eq!(status_of(&repository, &id).await, "completed");
     // The device moved with the switch: the phone holds the key, no hosted
     // session is active.
     assert_eq!(
@@ -2691,15 +2700,16 @@ async fn a_hosted_session_leaving_hands_the_request_to_the_one_that_stays() {
     let repository = bond_with_two_hosted_clients_and_a_phone().await;
     let (chat, web, phone) = (token("telegram"), token("telegram-web"), token("phone"));
     let id = ask(&repository, &phone, NOW).await;
-    repository
-        .approve_activation(&chat, &id, NOW)
-        .await
-        .unwrap();
     repository.close_session(&chat, NOW + 1).await.unwrap();
     // The request survives and the other hosted session carries it on.
-    assert_eq!(status_of(&repository, &id).await, "approved");
-    let answer = upload(&repository, &web, &id, &payload(10), NOW + 1).await;
-    assert_eq!(answer.request.unwrap().status, ActivationStatus::Syncing);
+    assert_eq!(status_of(&repository, &id).await, "pending");
+    assert_eq!(
+        state(&repository, &web, NOW + 1)
+            .await
+            .request
+            .map(|request| request.id),
+        Some(id.clone())
+    );
     // The last hosted session leaving ends it.
     repository.close_session(&web, NOW + 2).await.unwrap();
     assert_eq!(status_of(&repository, &id).await, "interrupted");
@@ -2759,11 +2769,8 @@ impl TransitionSigner for RecordingAuthority {
 async fn run_handoff_to_phone(repository: &PublicInfoRepository, now: u64) -> Result<(), String> {
     let (web, phone) = (token("telegram-web"), token("phone"));
     let id = ask(repository, &phone, now).await;
-    repository.approve_activation(&web, &id, now).await.unwrap();
-    upload(repository, &web, &id, &payload(10), now).await;
-    let fetched = download(repository, &phone, &id, 10, now + 1).await;
     repository
-        .complete_activation(&phone, &id, &sync_digest(&fetched), now + 1)
+        .approve_activation(&web, &id, now)
         .await
         .map(|_| ())
         .map_err(|error| format!("{error:?}"))
