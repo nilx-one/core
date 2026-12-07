@@ -23,8 +23,7 @@ use super::{PublicInfoRepository, TransitionSigner, device_transition};
 const HOUR_SECONDS: i64 = 60 * 60;
 const REQUEST_COLUMNS: &str = "id, requester_token_hash, approver_token_hash, requester_label, \
                                approver_label, epoch, status, created_at, deadline, sync_total, \
-                               sync_uploaded, sync_delivered, requester_keeps_state, \
-                               approver_keeps_state, requester_place";
+                               sync_uploaded, sync_delivered, approver_keeps_state, requester_place";
 
 /// Why an activation step did nothing.
 #[derive(Debug, thiserror::Error)]
@@ -68,10 +67,6 @@ struct Request {
     sync_total: Option<i64>,
     sync_uploaded: i64,
     sync_delivered: i64,
-    /// False for an asking client that keeps no device state: the whole
-    /// upload is parked for the owner and the switch follows at once.
-    /// Reserved for the shared Telegram session; no production path sets it.
-    requester_keeps_state: bool,
     /// False when the client that was active keeps no device state: its
     /// data is parked already, so its approval is the switch.
     approver_keeps_state: bool,
@@ -127,7 +122,7 @@ impl PublicInfoRepository {
         now: u64,
     ) -> Result<ActivationState, ActivationError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result = request(&mut transaction, token_hash, clock(now)?, true).await;
+        let result = request(&mut transaction, token_hash, clock(now)?).await;
         settle(transaction, result).await
     }
 
@@ -192,7 +187,6 @@ impl PublicInfoRepository {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = upload(
             &mut transaction,
-            self.transitions.as_ref(),
             token_hash,
             request_id,
             part,
@@ -574,26 +568,10 @@ fn signed(value: u64) -> Result<i64, sqlx::Error> {
     i64::try_from(value).map_err(|_| sqlx::Error::Protocol("activation value out of range".into()))
 }
 
-/// An inactive session that keeps no device state asks to become the active
-/// client inside the caller's transaction. The active client agrees and
-/// uploads as usual; the back-end parks the whole upload for the owner and
-/// switches, since nobody would fetch it. Reserved for the shared Telegram
-/// session: no production path opens such a request yet (owner decision of
-/// 2026-11-26), so only tests drive it.
-#[cfg(test)]
-pub(super) async fn request_for_stateless_client(
-    connection: &mut SqliteConnection,
-    token_hash: &str,
-    now: i64,
-) -> Step<ActivationState> {
-    request(connection, token_hash, now, false).await
-}
-
 async fn request(
     connection: &mut SqliteConnection,
     token_hash: &str,
     now: i64,
-    requester_keeps_state: bool,
 ) -> Step<ActivationState> {
     let session = live_session(connection, token_hash, now).await?;
     if session.active {
@@ -649,9 +627,8 @@ async fn request(
     let row = sqlx::query(&format!(
         "INSERT INTO product_activation_requests \
          (id, issuer, subject, requester_token_hash, approver_token_hash, requester_label, \
-          approver_label, epoch, status, created_at, deadline, requester_keeps_state, \
-          approver_keeps_state, requester_place) \
-         VALUES (lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) \
+          approver_label, epoch, status, created_at, deadline, approver_keeps_state, requester_place) \
+         VALUES (lower(hex(randomblob(16))), ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) \
          RETURNING {REQUEST_COLUMNS}"
     ))
     .bind(&session.issuer)
@@ -663,7 +640,6 @@ async fn request(
     .bind(session.epoch)
     .bind(now)
     .bind(deadline(now, RESPOND_SECONDS))
-    .bind(requester_keeps_state)
     .bind(approver_keeps_state)
     .bind(&session.client_place)
     .fetch_one(&mut *connection)
@@ -795,7 +771,6 @@ async fn decline(
 
 async fn upload(
     connection: &mut SqliteConnection,
-    signer: &dyn TransitionSigner,
     token_hash: &str,
     request_id: &str,
     part: UploadPartQuery,
@@ -810,12 +785,6 @@ async fn upload(
         now,
     )
     .await?;
-    // The last part again, after it parked the data and switched: the
-    // answer was lost, not the step. Nothing changes.
-    if request.status == ActivationStatus::Completed && !request.requester_keeps_state {
-        let shown = (ActivationRole::Approver, &request);
-        return state_with(connection, &session, now, Some(shown)).await;
-    }
     let uploading = request.status == ActivationStatus::Approved;
     if !uploading && request.status != ActivationStatus::Syncing {
         return Err(ActivationRefusal::StepRefused.into());
@@ -867,62 +836,11 @@ async fn upload(
         .bind(&request.id)
         .execute(&mut *connection)
         .await?;
-        // Nobody will fetch for a client without device state: the whole
-        // upload is parked for the owner and the switch happens now, in
-        // this transaction. This session is inactive afterwards.
-        if let (false, Some(digest)) = (request.requester_keeps_state, digest) {
-            park(connection, &session, &request.id, total, &digest, now).await?;
-            switch_active_client(connection, signer, &session, &request, Some(&digest), now)
-                .await?;
-            close(connection, &request.id, ActivationStatus::Completed, now).await?;
-            request.status = ActivationStatus::Completed;
-            let session = live_session(connection, token_hash, now).await?;
-            let shown = (ActivationRole::Approver, &request);
-            return state_with(connection, &session, now, Some(shown)).await;
-        }
     } else {
         return Err(ActivationRefusal::SyncOutOfOrder.into());
     }
     let shown = (ActivationRole::Approver, &request);
     state_with(connection, &session, now, Some(shown)).await
-}
-
-/// Replaces the owner's parked data with the request's whole upload. The
-/// request's own parts are deleted when it closes.
-async fn park(
-    connection: &mut SqliteConnection,
-    session: &Session,
-    request_id: &str,
-    total: i64,
-    digest: &str,
-    now: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM product_parked_payloads WHERE issuer = ? AND subject = ?")
-        .bind(&session.issuer)
-        .bind(&session.subject)
-        .execute(&mut *connection)
-        .await?;
-    sqlx::query(
-        "INSERT INTO product_parked_payloads (issuer, subject, total, digest, parked_at) \
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(&session.issuer)
-    .bind(&session.subject)
-    .bind(total)
-    .bind(digest)
-    .bind(now)
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query(
-        "INSERT INTO product_parked_payload_parts (issuer, subject, part_offset, data) \
-         SELECT ?, ?, part_offset, data FROM product_activation_sync WHERE request_id = ?",
-    )
-    .bind(&session.issuer)
-    .bind(&session.subject)
-    .bind(request_id)
-    .execute(&mut *connection)
-    .await?;
-    Ok(())
 }
 
 async fn download(
@@ -1455,7 +1373,7 @@ pub(super) async fn ask_on_sign_in(
     token_hash: &str,
     now: i64,
 ) -> Result<(), sqlx::Error> {
-    match request(connection, token_hash, now, true).await {
+    match request(connection, token_hash, now).await {
         Ok(_) | Err(ActivationError::Refused(_)) => Ok(()),
         Err(ActivationError::Storage(error)) => Err(error),
     }
@@ -1720,7 +1638,6 @@ fn decode(row: &SqliteRow) -> Result<Request, sqlx::Error> {
         sync_total: row.try_get("sync_total")?,
         sync_uploaded: row.try_get("sync_uploaded")?,
         sync_delivered: row.try_get("sync_delivered")?,
-        requester_keeps_state: row.try_get("requester_keeps_state")?,
         approver_keeps_state: row.try_get("approver_keeps_state")?,
         requester_place: row.try_get("requester_place")?,
     })

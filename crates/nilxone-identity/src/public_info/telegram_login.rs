@@ -1627,126 +1627,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(requests, 0);
-        // A chat that does ask is shown waiting for that client.
-        let chat_token: String =
-            sqlx::query_scalar("SELECT token_hash FROM telegram_chat_sessions")
-                .fetch_one(&repository.pool)
-                .await
-                .unwrap();
-        let mut connection = repository.pool.acquire().await.unwrap();
-        super::super::activation::request_for_stateless_client(&mut connection, &chat_token, 101)
-            .await
-            .unwrap();
-        drop(connection);
-        assert_eq!(
-            repository
-                .telegram_login_progress(state, 101)
-                .await
-                .unwrap(),
-            Some(TelegramLoginProgress::AwaitingApproval {
-                active_client_label: "Telegram · Mini App".into()
-            })
-        );
         (repository, web_token)
     }
 
     #[tokio::test]
-    /// Reserved for the shared Telegram session: no production path opens a
-    /// request from the chat since the owner decision of 2026-11-26, so this
-    /// drives one by hand to keep the parking contract covered.
-    async fn a_stateless_request_takes_over_once_its_data_is_parked() {
-        use nilxone_api::activation::{UploadPartQuery, sync_digest};
-
-        let state = "a".repeat(32);
-        let (repository, web) = chat_beside_the_mini_app(&state).await;
-        let asked = repository.activation_state(&web, 102).await.unwrap();
-        assert_eq!(asked.state, ClientState::ApprovalRequested);
-        let request = asked.request.unwrap();
-        assert_eq!(request.to_label, TELEGRAM_CHAT_CLIENT_LABEL);
-        // Agreeing alone switches nothing: the active client's data comes
-        // first, as in any handoff.
-        let agreed = repository
-            .approve_activation(&web, &request.id, 103)
-            .await
-            .unwrap();
-        assert_eq!(agreed.state, ClientState::UploadRequired);
-        assert_eq!(
-            repository
-                .telegram_login_progress(&state, 103)
-                .await
-                .unwrap(),
-            Some(TelegramLoginProgress::AwaitingApproval {
-                active_client_label: "Telegram · Mini App".into()
-            })
-        );
-        let data = br#"{"format":"nilx-one.activation-payload","version":1,"records":[]}"#;
-        let part = UploadPartQuery {
-            offset: 0,
-            total_bytes: data.len() as u64,
-        };
-        // The whole upload is parked for the owner and the chat is active.
-        let uploaded = repository
-            .upload_activation_sync_part(&web, &request.id, part, data, 104)
-            .await
-            .unwrap();
-        assert_eq!(uploaded.state, ClientState::ActiveElsewhere);
-        assert!(!uploaded.active);
-        assert_eq!(
-            chat_sessions(&repository).await,
-            [
-                ("Telegram · Mini App".to_owned(), false),
-                (TELEGRAM_CHAT_CLIENT_LABEL.to_owned(), true),
-            ]
-        );
-        let parked: (i64, String) =
-            sqlx::query_as("SELECT total, digest FROM product_parked_payloads")
-                .fetch_one(&repository.pool)
-                .await
-                .unwrap();
-        assert_eq!(parked, (data.len() as i64, sync_digest(data)));
-        let parts: Vec<Vec<u8>> =
-            sqlx::query_scalar("SELECT data FROM product_parked_payload_parts")
-                .fetch_all(&repository.pool)
-                .await
-                .unwrap();
-        assert_eq!(parts, [data.to_vec()]);
-        let in_transit: i64 = sqlx::query_scalar("SELECT count(*) FROM product_activation_sync")
-            .fetch_one(&repository.pool)
-            .await
-            .unwrap();
-        assert_eq!(in_transit, 0, "the handoff's own copy is gone");
-        assert_eq!(
-            repository
-                .telegram_login_progress(&state, 105)
-                .await
-                .unwrap(),
-            Some(TelegramLoginProgress::SignedIn)
-        );
-        // The same last part again only answers what happened.
-        assert_eq!(
-            repository
-                .upload_activation_sync_part(&web, &request.id, part, data, 106)
-                .await
-                .unwrap()
-                .state,
-            ClientState::ActiveElsewhere
-        );
-    }
-
-    #[tokio::test]
-    async fn a_refused_chat_request_leaves_it_signed_in_and_inactive() {
+    async fn a_chat_beside_an_active_client_is_signed_in_and_inactive() {
         let state = "b".repeat(32);
         let (repository, web) = chat_beside_the_mini_app(&state).await;
-        let id = repository
-            .activation_state(&web, 102)
-            .await
-            .unwrap()
-            .request
-            .unwrap()
-            .id;
-        let answered = repository.decline_activation(&web, &id, 103).await.unwrap();
-        assert_eq!(answered.state, ClientState::AuthenticatedActive);
-        // The request ended; the chat's session did not.
+        // The chat's session is signed in and waits, active elsewhere.
         assert_eq!(
             repository
                 .telegram_login_progress(&state, 104)

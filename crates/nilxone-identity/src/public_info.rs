@@ -191,7 +191,7 @@ impl PublicInfoRepository {
         add_request_data_kind(&pool).await?;
         add_sign_in_places(&pool).await?;
         add_active_device(&pool).await?;
-        cancel_stateless_requests(&pool).await?;
+        retire_stateless_requests(&pool).await?;
         widen_bot_notifications(&pool).await?;
         sqlx::raw_sql(include_str!("../public_info_notifications.sql"))
             .execute(&pool)
@@ -855,22 +855,35 @@ async fn open_session_in(
 
 /// A request the Telegram chat opened before it stopped asking (owner
 /// decision of 2026-11-26) must not hand activity to the chat after the
-/// upgrade: opening the store cancels every such open request, atomically.
-async fn cancel_stateless_requests(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+/// upgrade: opening a store that still has the `requester_keeps_state`
+/// column cancels every such open request and then drops the column, in one
+/// transaction. A store without the column has nothing to do.
+async fn retire_stateless_requests(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         });
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let cancelled = activation::cancel_stateless_requests(&mut transaction, now).await?;
-    transaction.commit().await?;
-    if cancelled > 0 {
-        tracing::warn!(
-            cancelled,
-            "cancelled open requests from clients without device state"
-        );
+    let present = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('product_activation_requests') \
+         WHERE name = 'requester_keeps_state')",
+    )
+    .fetch_one(&mut *transaction)
+    .await?;
+    if present {
+        let cancelled = activation::cancel_stateless_requests(&mut transaction, now).await?;
+        sqlx::query("ALTER TABLE product_activation_requests DROP COLUMN requester_keeps_state")
+            .execute(&mut *transaction)
+            .await?;
+        if cancelled > 0 {
+            tracing::warn!(
+                cancelled,
+                "cancelled open requests from clients without device state"
+            );
+        }
     }
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -878,7 +891,7 @@ async fn cancel_stateless_requests(pool: &SqlitePool) -> Result<(), sqlx::Error>
 /// device state up to the current shape: every earlier client kept its state.
 async fn add_request_data_kind(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut migration = pool.begin_with("BEGIN IMMEDIATE").await?;
-    for column in ["requester_keeps_state", "approver_keeps_state"] {
+    for column in ["approver_keeps_state"] {
         let present = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('product_activation_requests') \
              WHERE name = ?)",

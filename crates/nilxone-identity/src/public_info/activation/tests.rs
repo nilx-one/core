@@ -1713,26 +1713,46 @@ async fn the_active_client_parks_before_it_signs_out_and_the_next_one_applies_it
     );
 }
 
+/// Parks `data` for the owner of "bond" as the chat's data once was.
+async fn seed_parked(repository: &PublicInfoRepository, data: &[u8]) {
+    seed_parked_for(repository, "bond", data).await;
+}
+
+async fn seed_parked_for(repository: &PublicInfoRepository, subject: &str, data: &[u8]) {
+    sqlx::query(
+        "INSERT INTO product_parked_payloads (issuer, subject, total, digest, parked_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(ISSUER)
+    .bind(subject)
+    .bind(data.len() as i64)
+    .bind(sync_digest(data))
+    .bind(NOW as i64)
+    .execute(&repository.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_parked_payload_parts (issuer, subject, part_offset, data) \
+         VALUES (?, ?, 0, ?)",
+    )
+    .bind(ISSUER)
+    .bind(subject)
+    .bind(data)
+    .execute(&repository.pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_device_takes_activity_back_from_the_chat_and_applies_what_was_parked() {
     let repository = repository().await;
-    assert!(sign_in(&repository, "bond", "web", BROWSER, NOW, DAY).await);
-    assert!(!chat(&repository, "chat", NOW).await);
+    // The chat is the active client and its data is parked; the web client
+    // signs in after it.
+    assert!(chat(&repository, "chat", NOW).await);
+    assert!(!sign_in(&repository, "bond", "web", BROWSER, NOW, DAY).await);
     let (web, chat) = (token("web"), token("chat"));
-    // The chat asks; the web client agrees and uploads; the data is parked
-    // and the chat is active.
-    let mut connection = repository.pool.acquire().await.unwrap();
-    let asked = super::request_for_stateless_client(&mut connection, &chat, NOW as i64)
-        .await
-        .unwrap();
-    drop(connection);
-    let id = asked.request.unwrap().id;
-    repository
-        .approve_activation(&web, &id, NOW + 1)
-        .await
-        .unwrap();
     let data = payload(2_000);
-    upload(&repository, &web, &id, &data, NOW + 2).await;
+    seed_parked(&repository, &data).await;
     assert_eq!(
         active_clients(&repository).await,
         std::slice::from_ref(&chat)
@@ -1788,46 +1808,30 @@ async fn a_device_takes_activity_back_from_the_chat_and_applies_what_was_parked(
     assert_eq!(parked_rows(&repository).await, (0, 0));
 }
 
-/// Signs `name` in for `subject` as its Telegram chat (`actor`).
-async fn chat_of(repository: &PublicInfoRepository, subject: &str, name: &str, actor: i64) -> bool {
-    let active = sign_in_chat(repository, subject, name, NOW).await;
-    sqlx::query(
-        "INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash) \
-         VALUES ('bot', ?, ?)",
-    )
-    .bind(actor)
-    .bind(token(name))
-    .execute(&repository.pool)
-    .await
-    .unwrap();
-    active
-}
-
-async fn ask_as_stateless(repository: &PublicInfoRepository, name: &str, now: u64) -> String {
-    let mut connection = repository.pool.acquire().await.unwrap();
-    let asked = super::request_for_stateless_client(&mut connection, &token(name), now as i64)
-        .await
-        .unwrap();
-    asked.request.unwrap().id
-}
-
 #[tokio::test]
-async fn an_upgrade_cancels_open_requests_from_the_chat_and_keeps_everything_else() {
+async fn an_upgrade_cancels_open_requests_from_the_chat_and_drops_the_column() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}",
         directory.path().join("upgrade.sqlite").display()
     );
     let before = PublicInfoRepository::connect(&url).await.unwrap();
-    // Left as the old runtime could leave them, moments before the upgrade:
-    // A: the chat asked, nobody answered yet.
+    // The old runtime's shape: the column that retired.
+    sqlx::query(
+        "ALTER TABLE product_activation_requests \
+         ADD COLUMN requester_keeps_state INTEGER NOT NULL DEFAULT 1",
+    )
+    .execute(&before.pool)
+    .await
+    .unwrap();
+    // A: a request the chat made, nobody answered yet.
     assert!(sign_in(&before, "a", "a-web", BROWSER, NOW, DAY).await);
-    assert!(!chat_of(&before, "a", "a-chat", 41).await);
-    let pending = ask_as_stateless(&before, "a-chat", NOW).await;
-    // B: the chat asked, the browser agreed and uploaded one part of two.
+    assert!(!sign_in(&before, "a", "a-chat", TELEGRAM, NOW, DAY).await);
+    let pending = ask(&before, &token("a-chat"), NOW).await;
+    // B: the same, the browser agreed and uploaded one part of two.
     assert!(sign_in(&before, "b", "b-web", BROWSER, NOW, DAY).await);
-    assert!(!chat_of(&before, "b", "b-chat", 42).await);
-    let approved = ask_as_stateless(&before, "b-chat", NOW).await;
+    assert!(!sign_in(&before, "b", "b-chat", TELEGRAM, NOW, DAY).await);
+    let approved = ask(&before, &token("b-chat"), NOW).await;
     before
         .approve_activation(&token("b-web"), &approved, NOW + 1)
         .await
@@ -1847,26 +1851,24 @@ async fn an_upgrade_cancels_open_requests_from_the_chat_and_keeps_everything_els
         )
         .await
         .unwrap();
-    // C: the chat is active and a browser asks it: the chat is the approver.
-    assert!(chat_of(&before, "c", "c-chat", 43).await);
-    assert!(!sign_in(&before, "c", "c-web", BROWSER, NOW, DAY).await);
-    let to_chat = ask(&before, &token("c-web"), NOW + 1).await;
-    // D: an earlier chat takeover that completed, with its data parked.
-    assert!(sign_in(&before, "d", "d-web", BROWSER, NOW, DAY).await);
-    assert!(!chat_of(&before, "d", "d-chat", 44).await);
-    let done = ask_as_stateless(&before, "d-chat", NOW).await;
-    before
-        .approve_activation(&token("d-web"), &done, NOW + 1)
+    sqlx::query("UPDATE product_activation_requests SET requester_keeps_state = 0")
+        .execute(&before.pool)
         .await
         .unwrap();
-    upload(&before, &token("d-web"), &done, &payload(100), NOW + 2).await;
+    // C: a browser asks an active client that keeps its own state; it is not
+    // from the chat and stays.
+    assert!(sign_in(&before, "c", "c-web", BROWSER, NOW, DAY).await);
+    assert!(!sign_in(&before, "c", "c-phone", BROWSER, NOW, DAY).await);
+    let kept = ask(&before, &token("c-phone"), NOW + 1).await;
+    // D: parked data stays.
+    assert!(sign_in(&before, "d", "d-web", BROWSER, NOW, DAY).await);
+    seed_parked_for(&before, "d", &payload(100)).await;
     drop(before);
 
     let after = PublicInfoRepository::connect(&url).await.unwrap();
     assert_eq!(status_of(&after, &pending).await, "cancelled");
     assert_eq!(status_of(&after, &approved).await, "cancelled");
-    assert_eq!(status_of(&after, &to_chat).await, "pending");
-    assert_eq!(status_of(&after, &done).await, "completed");
+    assert_eq!(status_of(&after, &kept).await, "pending");
     assert_eq!(
         count(&after, "SELECT count(*) FROM product_activation_sync").await,
         0,
@@ -1877,6 +1879,16 @@ async fn an_upgrade_cancels_open_requests_from_the_chat_and_keeps_everything_els
         1,
         "parked data stays"
     );
+    assert_eq!(
+        count(
+            &after,
+            "SELECT count(*) FROM pragma_table_info('product_activation_requests') \
+             WHERE name = 'requester_keeps_state'",
+        )
+        .await,
+        0,
+        "the column is gone"
+    );
     // Nothing the old runtime started can hand activity to a chat now.
     assert_eq!(
         refused(
@@ -1886,35 +1898,9 @@ async fn an_upgrade_cancels_open_requests_from_the_chat_and_keeps_everything_els
         ),
         ActivationRefusal::StepRefused
     );
-    let last = UploadPartQuery {
-        offset: SYNC_PART_BYTES,
-        total_bytes: data.len() as u64,
-    };
-    assert_eq!(
-        refused(
-            after
-                .upload_activation_sync_part(
-                    &token("b-web"),
-                    &approved,
-                    last,
-                    &data[SYNC_PART_BYTES as usize..],
-                    NOW + 3,
-                )
-                .await
-        ),
-        ActivationRefusal::StepRefused
-    );
-    let mut active = active_clients(&after).await;
-    active.sort();
-    assert_eq!(
-        active,
-        [
-            token("a-web"),
-            token("b-web"),
-            token("c-chat"),
-            token("d-chat")
-        ]
-    );
+    // Opening again finds nothing left to do.
+    drop(after);
+    PublicInfoRepository::connect(&url).await.unwrap();
 }
 
 async fn sign_in_from(

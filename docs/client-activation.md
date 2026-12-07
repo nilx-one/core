@@ -24,7 +24,7 @@ What the current code does not do yet, and the target it moves to:
 | Activation freeze | Enforced for experience carry, independent parked-state mutations, migration proof/confirmation/commit, new Bond provisioning and new requests (see [The freeze](#the-freeze)). Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
 | Hosted actions | One order per Bond: every submission runs in one write transaction. A client-generated `action_id` (32 lowercase hex) makes a submission idempotent; the outcome is stored, and a repeat returns it and signs nothing. An `action_id` reused for another payload is refused. The signing key sits behind a port; a test double stands in. | Retention of the stored outcome is open in 0x1; here it is kept. The real signing service and the typed "no longer applies" refusal come with the hosted store. |
 | Signing authority | The completing switch that moves the `active` key to another device commits a `DEVICE-TRANSITION` record (`product_device_transitions`: seq, request id as `transition_id`, previous and next device, the completed sync digest, time, two signatures) in the same transaction as the session switch. The signatures come through the `TransitionSigner` port; with none connected the record is stored unsigned, and a signer that is down fails and rolls back the switch. A switch within the same device records nothing. | Devices are named by their `device` value, not yet by public key; the real signers and `DEVICE-SUCCEED` carrying wait for native devices. |
-| Hosted state | A client without device state is parked data (`requester_keeps_state = 0`, `approver_keeps_state = 0`). | The hosted store is the hosted device's state, kept per Bond. Parked data is a transitional device-state copy and is retired once the hosted store holds that state. |
+| Hosted state | A client without device state on the answering side is parked data (`approver_keeps_state = 0`); the asking side keeps no such flag any more. | The hosted store is the hosted device's state, kept per Bond. Parked data is a transitional device-state copy and is retired once the hosted store holds that state. |
 | Concurrent hosted actions | Not defined. | One order per Bond, and each explicit action signed at most once. The conflict rules are open in 0x1. |
 
 Each row is its own change. Until it lands, the sections below describe what the code does, and the target column wins where they differ. Nothing here activates a native device: none exists yet.
@@ -91,11 +91,11 @@ An inactive session asks with `request_activation`. The request binds the asking
 - There is no background sweep. Every read and every step first applies what is due on the request: a lapsed deadline, a session that is gone, an epoch that moved on.
 - A second approve, decline, cancel or complete answers what the first one did.
 
-### A client without device state
+### A chat does not ask
 
-A client that keeps no device state asks with `requester_keeps_state = 0`. This is reserved for the shared Telegram session: since the owner decision of 2026-11-26 no production path opens such a request, and the chat signs in inactive instead. The active client approves and uploads as in any handoff. The part that makes the upload whole parks it for the owner instead of waiting for a fetch: in one transaction the back-end replaces the owner's parked data (`product_parked_payloads`, `product_parked_payload_parts`) with this upload, compares the epoch and switches, and the request is `completed`. Nobody fetches, and the request's own parts are deleted as with every final status. The same last part again only answers that state.
+The Telegram chat never asks: since the owner decision of 2026-11-26 it signs in inactive, and a request has no client without device state on the asking side. The earlier path (a chat that asked, and whose upload was parked for the owner at the switch) is gone.
 
-**Upgrade.** Opening the store cancels every open request with `requester_keeps_state = 0`, in one transaction and through the same cleanup as any final status: it becomes `cancelled` and its uploaded parts are deleted. A request the previous runtime opened moments before the upgrade can therefore no longer be approved or uploaded into a switch. Completed requests, parked data, the active client and requests the chat answers as the approver are left as they are.
+**Upgrade.** Opening a store that still has the retired `requester_keeps_state` column cancels every open request with it set to 0, in one transaction and through the same cleanup as any final status: it becomes `cancelled` and its uploaded parts are deleted. The column is dropped in the same transaction. Completed requests, parked data, the active client and requests the chat answers as the approver are left as they are.
 
 **A chat that is already active.** A chat that took activity through the earlier path stays the active client; nothing transfers activity silently. It gives activity back the canonical way: a device asks and the chat approves (`docs/bot-notifications.md`), or the chat's session ends.
 
@@ -142,7 +142,7 @@ What an interruption means depends on the side, as decided:
 
 ### What the data is
 
-Core does not read the bytes. It stores them only while the request is open (or, for a client without device state, parks them as described above), deletes the request's copy with every final status, and never returns them to anyone but the asking session. The store opens with `secure_delete` on, so freed pages are overwritten.
+Core does not read the bytes. It stores them only while the request is open, deletes the request's copy with every final status, and never returns them to anyone but the asking session. The store opens with `secure_delete` on, so freed pages are overwritten.
 
 The contents are bounded by this contract, as the minimal option the specification allows:
 
