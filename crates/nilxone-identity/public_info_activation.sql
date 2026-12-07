@@ -28,9 +28,6 @@ WHERE active = 1 AND device <> 'hosted';
 -- asking client has been handed in its current pass, and `sync_digest` the
 -- SHA-256 of the whole, set when the upload is whole.
 --
--- `requester_keeps_state` is 0 for an asking client that keeps no device
--- state, such as the Telegram chat. Its request parks the whole upload for
--- the owner (`product_parked_payloads`) and switches at once; nobody fetches.
 -- `approver_keeps_state` is 0 when the client that was active keeps no
 -- device state: its data is already parked, so its approval is the switch.
 CREATE TABLE IF NOT EXISTS product_activation_requests (
@@ -53,7 +50,6 @@ CREATE TABLE IF NOT EXISTS product_activation_requests (
     sync_uploaded INTEGER NOT NULL DEFAULT 0 CHECK (sync_uploaded >= 0),
     sync_delivered INTEGER NOT NULL DEFAULT 0 CHECK (sync_delivered >= 0),
     sync_digest TEXT COLLATE BINARY CHECK (length(sync_digest) = 64),
-    requester_keeps_state INTEGER NOT NULL DEFAULT 1 CHECK (requester_keeps_state IN (0, 1)),
     approver_keeps_state INTEGER NOT NULL DEFAULT 1 CHECK (approver_keeps_state IN (0, 1)),
     requester_place TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
