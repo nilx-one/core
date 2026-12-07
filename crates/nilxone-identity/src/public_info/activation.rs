@@ -510,14 +510,16 @@ async fn park_step(
     state_with(connection, &session, now, None).await
 }
 
-/// Whether the session's client keeps its state on its device. The Telegram
-/// chat does not.
+/// Whether the session's client keeps its state on its own device. A hosted
+/// session does not: the hosted store is its state, so its agreement is the
+/// switch and nothing is uploaded.
 async fn keeps_state(
     connection: &mut SqliteConnection,
     token_hash: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM telegram_chat_sessions WHERE token_hash = ?)",
+        "SELECT NOT EXISTS(SELECT 1 FROM product_sessions \
+         WHERE token_hash = ? AND device = 'hosted')",
     )
     .bind(token_hash)
     .fetch_one(&mut *connection)
@@ -990,17 +992,19 @@ async fn switch_active_client(
     // The key moves to another device: the transition is committed with
     // the switch, bound to the completed sync.
     if before != device {
-        let digest =
-            match sync_digest {
-                Some(digest) => digest.to_owned(),
-                None => sqlx::query_scalar::<_, String>(
-                    "SELECT digest FROM product_parked_payloads WHERE issuer = ? AND subject = ?",
-                )
-                .bind(&session.issuer)
-                .bind(&session.subject)
-                .fetch_one(&mut *connection)
-                .await?,
-            };
+        // With no upload the answering client keeps no state of its own:
+        // what it hands over is what is parked for the owner, or nothing.
+        let digest = match sync_digest {
+            Some(digest) => digest.to_owned(),
+            None => sqlx::query_scalar::<_, String>(
+                "SELECT digest FROM product_parked_payloads WHERE issuer = ? AND subject = ?",
+            )
+            .bind(&session.issuer)
+            .bind(&session.subject)
+            .fetch_optional(&mut *connection)
+            .await?
+            .unwrap_or_else(|| nilxone_api::activation::sync_digest(&[])),
+        };
         device_transition::record(
             connection,
             signer,
