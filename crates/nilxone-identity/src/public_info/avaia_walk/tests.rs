@@ -4,8 +4,7 @@
 use super::*;
 use crate::{
     AvaiaLocation, AvaiaPubDress, DecimalU64, IdentityRepository, ProviderIdentity, PubDress,
-    aiaiaiai_sign_in::VerifiedSignIn,
-    public_info::LegacyBondMigrationRepository,
+    aiaiaiai_sign_in::VerifiedSignIn, public_info::LegacyBondMigrationRepository,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -41,7 +40,11 @@ async fn session(repository: &PublicInfoRepository, token: &str) -> Authenticate
         .open_session_for_test(&owner, token, false, "test", "", None, NOW, NOW + 3600)
         .await
         .unwrap();
-    repository.restore_session(token, NOW).await.unwrap().unwrap()
+    repository
+        .restore_session(token, NOW)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn setup() -> (
@@ -242,6 +245,8 @@ async fn external_position_change_and_inactive_session_fence_the_route() {
         repository
             .advance_hosted_avaia_walk(&chat, NEXT, 1000, NOW + 3)
             .await,
-        Err(AvaiaCheckpointError::Session(PublicInfoError::SessionInactive))
+        Err(AvaiaCheckpointError::Session(
+            PublicInfoError::SessionInactive
+        ))
     ));
 }
