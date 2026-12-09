@@ -59,6 +59,18 @@ impl AvaiaWalk {
                 GeoCoordinate::from_degrees(p[0], p[1]).map_err(|_| AvaiaWalkError::InvalidRoute)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Self::from_points(points)
+    }
+
+    /// Restore the exact quantized geometry of a previously validated route.
+    /// This is not a route planner or an access check.
+    ///
+    /// # Errors
+    /// Rejects invalid lengths and discontinuous longitude.
+    pub fn from_points(points: Vec<GeoCoordinate>) -> Result<Self, AvaiaWalkError> {
+        if points.len() < 2 || points.len() > MAX_WALK_ROUTE_POINTS {
+            return Err(AvaiaWalkError::InvalidRoute);
+        }
         let mut along_mm = vec![0u32];
         for pair in points.windows(2) {
             let a = degrees(pair[0]);
@@ -83,6 +95,12 @@ impl AvaiaWalk {
             along_mm,
             active_ms: 0,
         })
+    }
+
+    /// The immutable, quantized geometry to keep in a private checkpoint.
+    #[must_use]
+    pub fn points(&self) -> &[GeoCoordinate] {
+        &self.points
     }
 
     /// Advance to an absolute accumulated active-runtime checkpoint. Replays

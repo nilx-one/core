@@ -76,3 +76,18 @@ CREATE TABLE IF NOT EXISTS legacy_bond_migration_audit (
     outcome TEXT NOT NULL CHECK (outcome IN ('committed', 'conflict', 'rejected')),
     occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0)
 ) STRICT;
+
+-- Private route state, never a second location projection. The current
+-- coordinate is derived from geometry/active_ms and checked against
+-- avaia_locations before every mutation. No observation clock runs here.
+CREATE TABLE IF NOT EXISTS hosted_avaia_walks (
+    bond_id TEXT PRIMARY KEY NOT NULL COLLATE BINARY
+        REFERENCES legacy_bond_bindings(bond_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL CHECK (length(run_id) = 32),
+    route_json TEXT NOT NULL CHECK (length(route_json) <= 1048576),
+    active_ms INTEGER NOT NULL CHECK (active_ms >= 0),
+    observer TEXT NOT NULL,
+    session_epoch INTEGER NOT NULL CHECK (session_epoch >= 0),
+    position_updated_at INTEGER NOT NULL CHECK (position_updated_at >= 0),
+    travel_revision INTEGER NOT NULL CHECK (travel_revision >= 0)
+) STRICT;

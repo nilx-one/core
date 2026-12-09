@@ -102,3 +102,38 @@ graph data or a blocked route must not become a straight-line fallback.
 The native helper is an implementation building block; Telegram Gateway
 authorization, durable checkpoint ownership and Web/Wasm parity integration
 remain separate delivery steps.
+
+### Hosted-device checkpoint (dormant)
+
+A trusted foreground route executor can use the private
+`PublicInfoRepository::{start,read,advance,stop}_hosted_avaia_walk` methods.
+The additive `hosted_avaia_walks` table is installed by the combined
+legacy/product store's explicit preparation; it stores immutable E7 route
+geometry, absolute active elapsed milliseconds, a run id, observer session
+digest, and position/activation fences, keyed by the stable bound Bond.
+It does not create a second public location.
+
+- Start requires a configured Avaia at the exact published origin, a fresh
+  run id, the expected previous run (if any), and an active hosted product
+  session. The host must already have checked the owner-selected eligible
+  catalog destination and foreground SPECTATE observation. The repository
+  intentionally does not accept a chat command, a raw coordinate or an
+  arbitrary destination as authorization.
+- Each bounded tick (at most 30 seconds of actual active runtime) reconstructs
+  the same Core trajectory and writes its derived coordinate to
+  `avaia_locations` in the same immediate transaction as the checkpoint.
+  Repeated absolute ticks do not move Avaia twice. A read/reopen never accrues
+  time. Other hosted sessions may read or stop, but cannot drive that run.
+- Session expiration, inactive device, activation freeze, changed epoch,
+  newer run, or another published location/teleport prevents a subsequent
+  old checkpoint from moving Avaia. Stop fences the old observer; an explicit
+  new start replans from the last published position. No Bond location,
+  attendance, visit, inventory, payment or BondChain record is mutated.
+
+This is not a live command or a background scheduler. The host still needs
+catalog authorization, a single foreground runtime with an observed clock,
+an active observer lifecycle, typed Gateway commands, and a shared Web
+publication path. The legacy Web writer does not respect this run fence;
+do not enable concurrent legacy Web walking and hosted checkpoint execution
+until that cutover is verified. A moved position never proves real-world
+presence. No rollout follows from installing this additive schema.
