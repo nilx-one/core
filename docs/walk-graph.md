@@ -75,7 +75,6 @@ The binding adds about 107 KB to the Wasm runtime.
 
 Web still uses its TypeScript copy; switching it is a separate change.
 
-
 ### Renderer-independent walking progression
 
 The native contracts crate exposes `AvaiaWalk::from_route(&WalkRoute)` and
