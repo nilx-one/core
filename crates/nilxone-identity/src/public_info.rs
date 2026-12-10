@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod activation;
+mod avaia_walk;
 mod bot_admin;
 mod bot_notifications;
 mod bot_speech;
@@ -36,6 +37,7 @@ pub use telegram_login::{
 };
 
 pub use activation::ActivationError;
+pub use avaia_walk::{AvaiaCheckpoint, AvaiaCheckpointError, MAX_WALK_CHECKPOINT_DELTA_MS};
 pub use bot_notifications::{NOTIFICATION_TTL_SECONDS, NewBotNotification};
 pub use device_transition::{
     AuthorityDown, DeviceTransition, NoSigningAuthority, TransitionSignatures, TransitionSigner,
