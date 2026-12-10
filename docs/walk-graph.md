@@ -75,10 +75,6 @@ The binding adds about 107 KB to the Wasm runtime.
 
 Web still uses its TypeScript copy; switching it is a separate change.
 
----
-
-© 2026 aiaiaiai · aiaiaiai.org
-
 ### Renderer-independent walking progression
 
 The native contracts crate exposes `AvaiaWalk::from_route(&WalkRoute)` and
@@ -137,3 +133,7 @@ publication path. The legacy Web writer does not respect this run fence;
 do not enable concurrent legacy Web walking and hosted checkpoint execution
 until that cutover is verified. A moved position never proves real-world
 presence. No rollout follows from installing this additive schema.
+
+---
+
+© 2026 aiaiaiai · aiaiaiai.org
