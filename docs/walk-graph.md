@@ -75,6 +75,30 @@ The binding adds about 107 KB to the Wasm runtime.
 
 Web still uses its TypeScript copy; switching it is a separate change.
 
+### Renderer-independent walking progression
+
+The native contracts crate exposes `AvaiaWalk::from_route(&WalkRoute)` and
+`advance(active_ms)` for text and graphical hosts. The route is the planned
+pedestrian polyline, not a destination coordinate or weighted routing cost.
+The projection returns the simulated E7 coordinate, distance and time
+remaining, and whether the route endpoint has been reached. It follows each
+turn at 1.4 m/s, without MapLibre, animation frames, or a wall clock.
+
+A host supplies **absolute accumulated active runtime time**. Repeating a
+checkpoint is idempotent; an older checkpoint is rejected. A read does not
+advance time. An inactive host must not accrue time, and a replacement host
+must restore only an accepted checkpoint. This helper does not decide which
+host is active or confer permission to persist a coordinate, claim discovery,
+or complete an interaction. It does not change physical Bond location.
+
+The start and end may be snapped graph points. Hosts must separately resolve
+authorized off-graph approaches and target eligibility; reaching a snapped
+endpoint is not evidence of arrival at an arbitrary destination. Missing
+graph data or a blocked route must not become a straight-line fallback.
+The native helper is an implementation building block; Telegram Gateway
+authorization, durable checkpoint ownership and Web/Wasm parity integration
+remain separate delivery steps.
+
 ---
 
 © 2026 aiaiaiai · aiaiaiai.org

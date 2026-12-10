@@ -11,6 +11,7 @@ mod avaia_drive;
 mod avaia_life;
 mod avaia_proximity;
 mod avaia_pub_dress;
+mod avaia_walk;
 mod backpack;
 mod business_membership;
 mod business_point;
@@ -56,6 +57,10 @@ pub use avaia_proximity::{
     avaia_proximity_wire,
 };
 pub use avaia_pub_dress::{AvaiaPubDress, AvaiaPubDressError};
+pub use avaia_walk::{
+    AVAIA_WALK_SPEED_MM_PER_SECOND, AvaiaWalk, AvaiaWalkError, AvaiaWalkProgress,
+    MAX_WALK_ROUTE_MM, MAX_WALK_ROUTE_POINTS,
+};
 pub use backpack::{Backpack, Carries, Carry, Placed, Size, size_of};
 pub use business_membership::{BusinessCreatorRole, BusinessMemberRole};
 pub use business_point::{
