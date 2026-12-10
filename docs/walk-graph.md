@@ -75,9 +75,6 @@ The binding adds about 107 KB to the Wasm runtime.
 
 Web still uses its TypeScript copy; switching it is a separate change.
 
----
-
-© 2026 aiaiaiai · aiaiaiai.org
 
 ### Renderer-independent walking progression
 
@@ -102,3 +99,7 @@ graph data or a blocked route must not become a straight-line fallback.
 The native helper is an implementation building block; Telegram Gateway
 authorization, durable checkpoint ownership and Web/Wasm parity integration
 remain separate delivery steps.
+
+---
+
+© 2026 aiaiaiai · aiaiaiai.org
