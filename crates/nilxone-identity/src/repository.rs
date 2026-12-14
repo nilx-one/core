@@ -516,6 +516,13 @@ impl IdentityRepository {
                 .execute(&mut *transaction)
                 .await?;
         }
+        // 0008 rebuilds the column with the human catalogue only, so the
+        // Avaia chassis is admitted after it, in the same transaction.
+        if !schema.contains("'avaia-cleaner'") {
+            sqlx::raw_sql(include_str!("../migrations/0047_avaia_avatar_model.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -1102,6 +1109,37 @@ impl IdentityRepository {
         )
         .bind(model)
         .bind(pub_dress)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    /// The body the Avaia `owner` owns is drawn from, or `None` while none was
+    /// chosen (or there is no Avaia): clients draw the bare chassis then.
+    pub async fn avaia_avatar_model(&self, owner: &str) -> Result<Option<String>, RepositoryError> {
+        Ok(sqlx::query_scalar::<_, Option<String>>(
+            "SELECT avatar_model FROM identities \
+             WHERE identity_kind = 'avaia' AND owner_pub_dress = ?",
+        )
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    /// Records the body of the Avaia `owner` owns. Returns false when `owner`
+    /// owns no Avaia; a human study is refused by the schema, not here.
+    pub async fn set_avaia_avatar_model(
+        &self,
+        owner: &str,
+        model: &str,
+    ) -> Result<bool, RepositoryError> {
+        let updated = sqlx::query(
+            "UPDATE identities SET avatar_model = ? \
+             WHERE identity_kind = 'avaia' AND owner_pub_dress = ?",
+        )
+        .bind(model)
+        .bind(owner)
         .execute(&self.pool)
         .await?;
         Ok(updated.rows_affected() == 1)
@@ -2459,6 +2497,39 @@ mod tests {
                 .await
                 .expect("owned identity survives");
         assert_eq!(owner, "0x1Sky");
+        // The owned Avaia wears its own chassis, never a human study, and a
+        // human Bond never wears the chassis.
+        assert_eq!(
+            reopened.avaia_avatar_model(address).await.expect("no choice yet"),
+            None
+        );
+        assert!(
+            reopened
+                .set_avaia_avatar_model(address, "avaia-cleaner")
+                .await
+                .expect("chassis outfit accepted")
+        );
+        assert_eq!(
+            reopened.avaia_avatar_model(address).await.expect("stored outfit"),
+            Some("avaia-cleaner".to_owned())
+        );
+        assert!(
+            reopened
+                .set_avaia_avatar_model(address, "dasha-v2-study")
+                .await
+                .is_err()
+        );
+        assert!(reopened.set_avatar_model(address, "avaia").await.is_err());
+        assert!(
+            !reopened
+                .set_avaia_avatar_model("0NoAvaia", "avaia")
+                .await
+                .expect("an owner without an Avaia is not an error")
+        );
+        assert_eq!(
+            reopened.avatar_model(address).await.expect("human choice kept"),
+            Some("dasha-v2-study".to_owned())
+        );
         let provider: String = sqlx::query_scalar(
             "SELECT pub_dress FROM identity_providers WHERE provider_subject = '12345'",
         )
