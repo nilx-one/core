@@ -7,10 +7,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nilxone_api::bot_login::{ChatAvatarBody, LoginStartRequest, LoginStartResponse};
 
-/// What a chat's choice of 3D model came to. Only `Stored` changed anything.
+/// What a chat's choice of 3D model came to. Only a first `Stored` changed
+/// anything; a repeat of its `action_id` returns `Stored` and writes nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChatAvatarOutcome {
     Stored,
+    /// The `action_id` is not 32 lowercase hexadecimal characters.
+    InvalidActionId,
+    /// The `action_id` already named another explicit action of the owner.
+    ActionIdReused,
+    /// An activation of the owner is frozen: nobody writes until it ends.
+    ActivationFrozen,
     /// No live session for this bot and sender, or it acts for no Bond.
     SignInRequired,
     /// Another client of the owner is active.
@@ -25,7 +32,7 @@ use sqlx::Row;
 
 use crate::aiaiaiai_sign_in::{SignInClient, SignInError, SignInTransaction, VerifiedSignIn};
 
-use nilxone_api::activation::ClientState;
+use nilxone_api::activation::{ClientState, is_action_id};
 
 use super::{
     AuthenticatedProfile, PublicInfoError, PublicInfoRepository, activation::ActivationError,
@@ -719,14 +726,25 @@ impl PublicInfoRepository {
     /// Store which 3D model the chat's own Bond, or that Bond's Avaia, is
     /// drawn from. The chat must be the owner's active client: activity and
     /// the Bond binding are proven in the same transaction as the write.
+    ///
+    /// The choice is one explicit action of the owner
+    /// (`docs/client-activation.md`, "Hosted actions"): `action_id` joins
+    /// the owner's single order in `product_hosted_actions`, so a delivery
+    /// of the same choice again returns `Stored` and writes nothing, and an
+    /// `action_id` reused for another payload is refused. Nobody writes
+    /// while an activation is frozen.
     pub async fn set_chat_avatar_model(
         &self,
         workload_subject: &str,
         sender_id: u64,
+        action_id: &str,
         body: ChatAvatarBody,
         model: &str,
         now: u64,
     ) -> Result<ChatAvatarOutcome, PublicInfoError> {
+        if !is_action_id(action_id) {
+            return Ok(ChatAvatarOutcome::InvalidActionId);
+        }
         if !body.publishes(model) {
             return Ok(ChatAvatarOutcome::UnknownModel);
         }
@@ -735,7 +753,7 @@ impl PublicInfoRepository {
         };
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let bond = sqlx::query(
-            "SELECT i.pub_dress, s.active
+            "SELECT i.pub_dress, s.active, s.issuer, s.subject
              FROM telegram_chat_sessions t
              JOIN product_sessions s ON s.token_hash = t.token_hash
              JOIN public_profiles p
@@ -757,6 +775,34 @@ impl PublicInfoRepository {
             return Ok(ChatAvatarOutcome::Inactive);
         }
         let owner: String = bond.try_get("pub_dress")?;
+        let issuer: String = bond.try_get("issuer")?;
+        let subject: String = bond.try_get("subject")?;
+        // Domain-separated, so no hosted payload can share its digest.
+        let digest: String = Sha256::digest(
+            format!("nilxone/telegram-avatar/v1\n{}\n{model}", body.key()).as_bytes(),
+        )
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        let stored = sqlx::query_scalar::<_, String>(
+            "SELECT payload_digest FROM product_hosted_actions
+             WHERE issuer = ? AND subject = ? AND action_id = ?",
+        )
+        .bind(&issuer)
+        .bind(&subject)
+        .bind(action_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(stored) = stored {
+            return Ok(if stored == digest {
+                ChatAvatarOutcome::Stored
+            } else {
+                ChatAvatarOutcome::ActionIdReused
+            });
+        }
+        if super::activation::is_frozen(&mut transaction, &issuer, &subject, now).await? {
+            return Ok(ChatAvatarOutcome::ActivationFrozen);
+        }
         let updated = match body {
             ChatAvatarBody::Bond => sqlx::query(
                 "UPDATE identities SET avatar_model = ?
@@ -774,8 +820,94 @@ impl PublicInfoRepository {
         if updated.rows_affected() != 1 {
             return Ok(ChatAvatarOutcome::AvaiaUnavailable);
         }
+        // Applied by the service, not signed by a client: no signature.
+        sqlx::query(
+            "INSERT INTO product_hosted_actions
+             (issuer, subject, action_id, payload_digest, signature, created_at)
+             VALUES (?, ?, ?, ?, x'', ?)",
+        )
+        .bind(&issuer)
+        .bind(&subject)
+        .bind(action_id)
+        .bind(&digest)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(ChatAvatarOutcome::Stored)
+    }
+
+    /// Tests of other crates only: an active chat session of `actor` for
+    /// `workload_subject`, live from `now` for ten minutes and bound to the
+    /// human Bond `pub_dress`. Needs the identity and the legacy migration
+    /// schemas on the same database.
+    ///
+    /// # Errors
+    /// Storage errors.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn seed_active_chat_for_test(
+        &self,
+        workload_subject: &str,
+        actor: i64,
+        pub_dress: &str,
+        now: i64,
+    ) -> Result<(), PublicInfoError> {
+        const ISSUER: &str = "https://auth.aiaiaiai.org";
+        let token = "c".repeat(64);
+        let subject = format!("seed-{actor}");
+        sqlx::query(
+            "INSERT INTO public_profiles (issuer, subject, last_auth_time) VALUES (?, ?, ?)",
+        )
+        .bind(ISSUER)
+        .bind(&subject)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let profile_id: String = sqlx::query_scalar(
+            "SELECT profile_id FROM public_profiles WHERE issuer = ? AND subject = ?",
+        )
+        .bind(ISSUER)
+        .bind(&subject)
+        .fetch_one(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO product_sessions
+             (token_hash, issuer, subject, profile_id, created_at, expires_at, active)
+             VALUES (?, ?, ?, ?, ?, ?, 1)",
+        )
+        .bind(&token)
+        .bind(ISSUER)
+        .bind(&subject)
+        .bind(&profile_id)
+        .bind(now)
+        .bind(now + 600)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO identities (pub_dress, identity_kind) VALUES (?, 'human')")
+            .bind(pub_dress)
+            .execute(&self.pool)
+            .await?;
+        let bond_id: String = sqlx::query_scalar(
+            "INSERT INTO legacy_bond_keys (legacy_pub_dress) VALUES (?) RETURNING bond_id",
+        )
+        .bind(pub_dress)
+        .fetch_one(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO legacy_bond_bindings (bond_id, profile_id, linked_at) VALUES (?, ?, ?)",
+        )
+        .bind(&bond_id)
+        .bind(&profile_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO telegram_chat_sessions VALUES (?, ?, ?)")
+            .bind(workload_subject)
+            .bind(actor)
+            .bind(&token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn telegram_chat_session(

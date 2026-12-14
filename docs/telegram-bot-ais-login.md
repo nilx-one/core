@@ -126,6 +126,7 @@ The body is the chat, whose body is dressed (`bond` or `avaia`) and the model:
 
 ~~~json
 {"chat":{"version":1,"provider":"telegram","provider_actor_id":42,"chat_id":42},
+ "action_id":"0123456789abcdef0123456789abcdef",
  "body":"avaia","model":"avaia-cleaner"}
 ~~~
 
@@ -138,7 +139,18 @@ and only while the chat is the owner's active client; the binding, activity
 and the write share one transaction. Answers: `204` stored, `401
 provider_authentication_required` without a live session, `409 chat_inactive`
 while another client is active, `409 avaia_unavailable` before the Avaia
-exists, `422 unknown_avatar_model`, `503 avatar_unavailable`. The profile reads
+exists, `409 activation_frozen` while a handoff between clients is under
+way, `422 unknown_avatar_model`, `422 invalid_action_id`, `409
+action_id_reused`, `503 avatar_unavailable`.
+
+A choice is one explicit action of the owner (`docs/client-activation.md`,
+"Hosted actions"). The bot generates `action_id`, 32 lowercase hex, once per
+press and keeps it for every delivery of that press. Core records it in
+`product_hosted_actions` in the transaction that writes, with the digest of
+the choice and no signature. A repeat returns `204` and writes nothing, so a
+late retry of an older press cannot undo a newer one. The same id for another
+choice is `action_id_reused`. The freeze is checked in that transaction too,
+as for every other write. The profile reads
 carry the current choice as `avatar_model` on the Bond and on its Avaia,
 absent while none was made. Each sender has its own budget of 60 choices a
 minute.

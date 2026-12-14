@@ -278,6 +278,15 @@ impl ChatAvatarBody {
         }
     }
 
+    /// The wire name of the body.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Bond => "bond",
+            Self::Avaia => "avaia",
+        }
+    }
+
     /// Whether `model` is published for this body.
     #[must_use]
     pub fn publishes(self, model: &str) -> bool {
@@ -286,10 +295,16 @@ impl ChatAvatarBody {
 }
 
 /// One choice of 3D model, from the verified sender of a private chat.
+///
+/// `action_id` is generated once per press, 32 lowercase hexadecimal
+/// characters ([`crate::activation::is_action_id`]), and kept for every
+/// delivery of that press: Core applies an action at most once, and an id
+/// reused for another choice is refused.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatAvatarChoice {
     pub chat: ChatActivationQuery,
+    pub action_id: String,
     pub body: ChatAvatarBody,
     pub model: String,
 }
@@ -297,13 +312,17 @@ pub struct ChatAvatarChoice {
 refusals! {
     /// Why a choice of 3D model was not stored. None of them changed anything.
     /// `ChatInactive`: another client of the owner is active; the chat may
-    /// choose once activity is handed over.
+    /// choose once activity is handed over. `ActivationFrozen`: a handoff is
+    /// under way; nobody writes until it ends.
     ChatAvatarRefusal {
         InvalidProviderEvidence => ("invalid_provider_evidence", 422),
         ServiceAuthenticationRequired => ("service_authentication_required", 401),
         AuthenticationRequired => ("provider_authentication_required", 401),
         UnknownAvatarModel => ("unknown_avatar_model", 422),
+        InvalidActionId => ("invalid_action_id", 422),
+        ActionIdReused => ("action_id_reused", 409),
         ChatInactive => ("chat_inactive", 409),
+        ActivationFrozen => ("activation_frozen", 409),
         AvaiaUnavailable => ("avaia_unavailable", 409),
         RateLimited => ("login_rate_limited", 429),
         AvatarUnavailable => ("avatar_unavailable", 503),
@@ -603,11 +622,26 @@ mod tests {
         assert!(!ChatAvatarBody::Bond.publishes("retired-study"));
         let choice: ChatAvatarChoice = serde_json::from_value(serde_json::json!({
             "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42},
+            "action_id": "0123456789abcdef0123456789abcdef",
             "body": "avaia",
             "model": "avaia-cleaner",
         }))
         .unwrap();
         assert_eq!(choice.body, ChatAvatarBody::Avaia);
+        assert!(crate::activation::is_action_id(&choice.action_id));
+        // Every delivery of a choice names its press.
+        assert!(
+            serde_json::from_value::<ChatAvatarChoice>(serde_json::json!({
+                "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42},
+                "body": "avaia",
+                "model": "avaia-cleaner",
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            ChatAvatarRefusal::from_code("activation_frozen"),
+            Some(ChatAvatarRefusal::ActivationFrozen)
+        );
         assert_eq!(
             ChatAvatarRefusal::from_code("chat_inactive"),
             Some(ChatAvatarRefusal::ChatInactive)
