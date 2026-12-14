@@ -117,6 +117,32 @@ mode. The check and the write are one statement. Answers: `204` applied,
 of range. Each sender has its own budget of 60 reports a minute, apart from the
 chat's other routes. Neither the coordinate nor the request is logged.
 
+### 3D model
+
+Route: POST /api/v1/telegram/avatar (`nilxone_api::bot_login::CHAT_AVATAR_PATH`),
+behind the same bot-service authentication as login start.
+
+The body is the chat, whose body is dressed (`bond` or `avaia`) and the model:
+
+~~~json
+{"chat":{"version":1,"provider":"telegram","provider_actor_id":42,"chat_id":42},
+ "body":"avaia","model":"avaia-cleaner"}
+~~~
+
+The catalogue is Core's: a Bond wears one of `BOND_AVATAR_MODELS`
+(`sky-study`, `dasha-study`, `kai-study`, `dasha-v2-study`), an Avaia one of
+`AVAIA_AVATAR_MODELS` (`avaia`, `avaia-cleaner`), never the other's; the
+identity schema refuses the crossing as well. Core stores the choice only for
+the human Bond the chat's live session is bound to, or that Bond's own Avaia,
+and only while the chat is the owner's active client; the binding, activity
+and the write share one transaction. Answers: `204` stored, `401
+provider_authentication_required` without a live session, `409 chat_inactive`
+while another client is active, `409 avaia_unavailable` before the Avaia
+exists, `422 unknown_avatar_model`, `503 avatar_unavailable`. The profile reads
+carry the current choice as `avatar_model` on the Bond and on its Avaia,
+absent while none was made. Each sender has its own budget of 60 choices a
+minute.
+
 ### Progress for the page
 
 Route: GET /api/v1/telegram/login/progress?state=… (public, like the callback).

@@ -228,6 +228,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_active_chat_chooses_its_bonds_and_its_avaias_model_and_nothing_else() {
+        use crate::public_info::ChatAvatarOutcome::{
+            AvaiaUnavailable, Inactive, SignInRequired, Stored, UnknownModel,
+        };
+        use nilxone_api::bot_login::ChatAvatarBody::{Avaia, Bond};
+
+        let (store, dir) = store().await;
+        let token = token('a');
+        let profile_id = profile(&store, "subject-a", &token).await;
+        attach(&store, "0x1owner", &profile_id).await;
+        exec(
+            &store,
+            "INSERT INTO telegram_chat_sessions VALUES ('bot', 42, ?)",
+            &[&token],
+        )
+        .await;
+        let repository = &store.repository;
+        let choose = |bot, actor, body, model| async move {
+            repository
+                .set_chat_avatar_model(bot, actor, body, model, NOW)
+                .await
+                .unwrap()
+        };
+
+        // Signed in but another client is active: nothing is written.
+        assert_eq!(choose("bot", 42, Bond, "kai-study").await, Inactive);
+        exec(
+            &store,
+            "UPDATE product_sessions SET active = 1 WHERE token_hash = ?",
+            &[&token],
+        )
+        .await;
+        assert_eq!(
+            choose("other-bot", 42, Bond, "kai-study").await,
+            SignInRequired
+        );
+        assert_eq!(choose("bot", 99, Bond, "kai-study").await, SignInRequired);
+        assert_eq!(choose("bot", 42, Bond, "avaia").await, UnknownModel);
+        assert_eq!(choose("bot", 42, Bond, "kai-study").await, Stored);
+        assert_eq!(
+            choose("bot", 42, Avaia, "avaia-cleaner").await,
+            AvaiaUnavailable
+        );
+
+        let legacy = IdentityRepository::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("session.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let address = "0x1owner".parse().unwrap();
+        legacy
+            .configure_owned_avaia(
+                &address,
+                &crate::AvaiaPubDress::derive_default(&address),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(choose("bot", 42, Avaia, "sky-study").await, UnknownModel);
+        assert_eq!(choose("bot", 42, Avaia, "avaia-cleaner").await, Stored);
+
+        let owner = repository
+            .restore_session(&token, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = repository
+            .read_chat_bond_state(&owner, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.avatar_model.as_deref(), Some("kai-study"));
+        assert_eq!(
+            state.avaia.unwrap().avatar_model.as_deref(),
+            Some("avaia-cleaner")
+        );
+        assert_eq!(
+            legacy
+                .avaia_avatar_model("0x1owner")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("avaia-cleaner")
+        );
+
+        // An expired session chooses nothing.
+        assert_eq!(
+            repository
+                .set_chat_avatar_model("bot", 42, Bond, "sky-study", NOW + 600)
+                .await
+                .unwrap(),
+            SignInRequired
+        );
+    }
+
+    #[tokio::test]
     async fn a_live_bound_session_resolves_its_bond() {
         let (store, _dir) = store().await;
         let profile_id = profile(&store, "subject-a", &token('a')).await;

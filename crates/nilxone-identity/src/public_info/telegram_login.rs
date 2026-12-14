@@ -5,7 +5,21 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nilxone_api::bot_login::{LoginStartRequest, LoginStartResponse};
+use nilxone_api::bot_login::{ChatAvatarBody, LoginStartRequest, LoginStartResponse};
+
+/// What a chat's choice of 3D model came to. Only `Stored` changed anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatAvatarOutcome {
+    Stored,
+    /// No live session for this bot and sender, or it acts for no Bond.
+    SignInRequired,
+    /// Another client of the owner is active.
+    Inactive,
+    /// The Bond owns no Avaia to dress.
+    AvaiaUnavailable,
+    /// The model is not published for that body.
+    UnknownModel,
+}
 use sha2::{Digest as _, Sha256};
 use sqlx::Row;
 
@@ -700,6 +714,68 @@ impl PublicInfoRepository {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() != 0)
+    }
+
+    /// Store which 3D model the chat's own Bond, or that Bond's Avaia, is
+    /// drawn from. The chat must be the owner's active client: activity and
+    /// the Bond binding are proven in the same transaction as the write.
+    pub async fn set_chat_avatar_model(
+        &self,
+        workload_subject: &str,
+        sender_id: u64,
+        body: ChatAvatarBody,
+        model: &str,
+        now: u64,
+    ) -> Result<ChatAvatarOutcome, PublicInfoError> {
+        if !body.publishes(model) {
+            return Ok(ChatAvatarOutcome::UnknownModel);
+        }
+        let (Ok(actor_id), Ok(now)) = (i64::try_from(sender_id), i64::try_from(now)) else {
+            return Ok(ChatAvatarOutcome::SignInRequired);
+        };
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let bond = sqlx::query(
+            "SELECT i.pub_dress, s.active
+             FROM telegram_chat_sessions t
+             JOIN product_sessions s ON s.token_hash = t.token_hash
+             JOIN public_profiles p
+               ON p.profile_id = s.profile_id AND p.issuer = s.issuer AND p.subject = s.subject
+             JOIN legacy_bond_bindings b ON b.profile_id = s.profile_id
+             JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
+             JOIN identities i ON i.pub_dress = k.legacy_pub_dress AND i.identity_kind = 'human'
+             WHERE t.workload_subject = ? AND t.actor_id = ? AND s.expires_at > ?",
+        )
+        .bind(workload_subject)
+        .bind(actor_id)
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(bond) = bond else {
+            return Ok(ChatAvatarOutcome::SignInRequired);
+        };
+        if bond.try_get::<i64, _>("active")? != 1 {
+            return Ok(ChatAvatarOutcome::Inactive);
+        }
+        let owner: String = bond.try_get("pub_dress")?;
+        let updated = match body {
+            ChatAvatarBody::Bond => sqlx::query(
+                "UPDATE identities SET avatar_model = ?
+                 WHERE pub_dress = ? AND identity_kind = 'human'",
+            ),
+            ChatAvatarBody::Avaia => sqlx::query(
+                "UPDATE identities SET avatar_model = ?
+                 WHERE owner_pub_dress = ? AND identity_kind = 'avaia'",
+            ),
+        }
+        .bind(model)
+        .bind(&owner)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(ChatAvatarOutcome::AvaiaUnavailable);
+        }
+        transaction.commit().await?;
+        Ok(ChatAvatarOutcome::Stored)
     }
 
     async fn telegram_chat_session(

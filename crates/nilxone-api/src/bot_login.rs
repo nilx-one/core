@@ -211,6 +211,10 @@ pub struct ChatAvaia {
     pub pub_dress: String,
     pub configured: bool,
     pub location: Option<ChatAvaiaLocation>,
+    /// The chassis its owner chose; absent while none was, when clients draw
+    /// the bare chassis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,6 +246,68 @@ pub enum ChatSeedsEntryKind {
     Sale,
     Craft,
     Subscription,
+}
+
+/// POST [`ChatAvatarChoice`]: the chat chooses the 3D model its Bond or the
+/// Bond's Avaia is drawn from. Only the active chat's own Bond: `204` once
+/// stored, refusals are [`ChatAvatarRefusal`] codes.
+pub const CHAT_AVATAR_PATH: &str = "/api/v1/telegram/avatar";
+
+/// The published human studies a Bond may be drawn from.
+pub const BOND_AVATAR_MODELS: &[&str] =
+    &["sky-study", "dasha-study", "kai-study", "dasha-v2-study"];
+/// The chassis an Avaia may be drawn from. A Bond never wears one, and an
+/// Avaia never wears a human study.
+pub const AVAIA_AVATAR_MODELS: &[&str] = &["avaia", "avaia-cleaner"];
+
+/// Whose body a choice is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAvatarBody {
+    Bond,
+    Avaia,
+}
+
+impl ChatAvatarBody {
+    /// The models published for this body, in display order.
+    #[must_use]
+    pub const fn models(self) -> &'static [&'static str] {
+        match self {
+            Self::Bond => BOND_AVATAR_MODELS,
+            Self::Avaia => AVAIA_AVATAR_MODELS,
+        }
+    }
+
+    /// Whether `model` is published for this body.
+    #[must_use]
+    pub fn publishes(self, model: &str) -> bool {
+        self.models().contains(&model)
+    }
+}
+
+/// One choice of 3D model, from the verified sender of a private chat.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAvatarChoice {
+    pub chat: ChatActivationQuery,
+    pub body: ChatAvatarBody,
+    pub model: String,
+}
+
+refusals! {
+    /// Why a choice of 3D model was not stored. None of them changed anything.
+    /// `ChatInactive`: another client of the owner is active; the chat may
+    /// choose once activity is handed over.
+    ChatAvatarRefusal {
+        InvalidProviderEvidence => ("invalid_provider_evidence", 422),
+        ServiceAuthenticationRequired => ("service_authentication_required", 401),
+        AuthenticationRequired => ("provider_authentication_required", 401),
+        UnknownAvatarModel => ("unknown_avatar_model", 422),
+        ChatInactive => ("chat_inactive", 409),
+        AvaiaUnavailable => ("avaia_unavailable", 409),
+        RateLimited => ("login_rate_limited", 429),
+        AvatarUnavailable => ("avatar_unavailable", 503),
+    }
 }
 
 /// Signed Telegram live location report for the active Bond.
@@ -522,5 +588,29 @@ mod tests {
             1_000
         ));
         assert!(!verify_request(token, "garbage", START_PATH, body, 1_000));
+    }
+
+    #[test]
+    fn a_bond_and_its_avaia_never_share_a_model() {
+        for model in BOND_AVATAR_MODELS {
+            assert!(ChatAvatarBody::Bond.publishes(model));
+            assert!(!ChatAvatarBody::Avaia.publishes(model), "{model}");
+        }
+        for model in AVAIA_AVATAR_MODELS {
+            assert!(ChatAvatarBody::Avaia.publishes(model));
+            assert!(!ChatAvatarBody::Bond.publishes(model), "{model}");
+        }
+        assert!(!ChatAvatarBody::Bond.publishes("retired-study"));
+        let choice: ChatAvatarChoice = serde_json::from_value(serde_json::json!({
+            "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 42, "chat_id": 42},
+            "body": "avaia",
+            "model": "avaia-cleaner",
+        }))
+        .unwrap();
+        assert_eq!(choice.body, ChatAvatarBody::Avaia);
+        assert_eq!(
+            ChatAvatarRefusal::from_code("chat_inactive"),
+            Some(ChatAvatarRefusal::ChatInactive)
+        );
     }
 }
