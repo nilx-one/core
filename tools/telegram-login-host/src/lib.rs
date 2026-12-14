@@ -36,11 +36,12 @@ use nilxone_api::{
         DECIDE_PATH as ADMIN_DECIDE_PATH, PULL_PATH as ADMIN_PULL_PATH,
     },
     bot_login::{
-        CHAT_ACTIVATION_ANSWER_PATH, CHAT_ACTIVATION_PATH, CHAT_LOCATION_PATH, CHAT_PROFILE_PATH,
-        CONFIRM_PATH, ChatActivationAnswer, ChatActivationQuery, ChatAvaia, ChatAvaiaLocation,
-        ChatAvaiaProfile, ChatLocationReport, ChatProfileQuery, ChatProfileSection,
-        GATEWAY_HEALTH_PATH, LoginConfirmRefusal, LoginConfirmRequest, LoginConfirmResponse,
-        LoginStartRefusal, LoginStartRequest, START_PATH,
+        CHAT_ACTIVATION_ANSWER_PATH, CHAT_ACTIVATION_PATH, CHAT_AVATAR_PATH, CHAT_LOCATION_PATH,
+        CHAT_PROFILE_PATH, CONFIRM_PATH, ChatActivationAnswer, ChatActivationQuery, ChatAvaia,
+        ChatAvaiaLocation, ChatAvaiaProfile, ChatAvatarChoice, ChatAvatarRefusal,
+        ChatLocationReport, ChatProfileQuery, ChatProfileSection, GATEWAY_HEALTH_PATH,
+        LoginConfirmRefusal, LoginConfirmRequest, LoginConfirmResponse, LoginStartRefusal,
+        LoginStartRequest, START_PATH,
     },
     bot_notifications::{
         ACK_PATH as NOTIFICATIONS_ACK_PATH, NotificationAck, NotificationPull,
@@ -53,8 +54,8 @@ use nilxone_api::{
 use nilxone_identity::{
     aiaiaiai_sign_in::SignInClient,
     public_info::{
-        ActivationError, LegacyBondMigrationRepository, PublicInfoRepository, TelegramLoginError,
-        TelegramLoginProgress,
+        ActivationError, ChatAvatarOutcome, LegacyBondMigrationRepository, PublicInfoRepository,
+        TelegramLoginError, TelegramLoginProgress,
     },
     rate_limit::AttemptLimiter,
 };
@@ -127,6 +128,7 @@ fn router(host: LoginHost) -> Router {
             .route(CONFIRM_PATH, post(confirm_login))
             .route(CHAT_PROFILE_PATH, post(chat_profile))
             .route(CHAT_LOCATION_PATH, post(chat_location))
+            .route(CHAT_AVATAR_PATH, post(chat_avatar))
             .route(CHAT_ACTIVATION_PATH, post(chat_activation))
             .route(CHAT_ACTIVATION_ANSWER_PATH, post(chat_activation_answer))
             .route(NOTIFICATIONS_PULL_PATH, post(pull_notifications))
@@ -590,6 +592,74 @@ async fn chat_location(
     }
 }
 
+fn avatar_refusal(reason: ChatAvatarRefusal, message: &str) -> Response {
+    no_store_error(
+        StatusCode::from_u16(reason.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        reason.code(),
+        message,
+    )
+}
+
+async fn chat_avatar(
+    State(host): State<LoginHost>,
+    principal: Option<Extension<AuthorizedLoginBot>>,
+    Json(choice): Json<ChatAvatarChoice>,
+) -> Response {
+    let (subject, now) = match verified_chat_caller(&host, principal, &choice.chat, "avatar") {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    match host
+        .repository
+        .set_chat_avatar_model(
+            &subject,
+            choice.chat.provider_actor_id,
+            &choice.action_id,
+            choice.body,
+            &choice.model,
+            now,
+        )
+        .await
+    {
+        Ok(ChatAvatarOutcome::Stored) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ChatAvatarOutcome::SignInRequired) => avatar_refusal(
+            ChatAvatarRefusal::AuthenticationRequired,
+            "Sign in from this chat.",
+        ),
+        Ok(ChatAvatarOutcome::Inactive) => avatar_refusal(
+            ChatAvatarRefusal::ChatInactive,
+            "Another client of this Bond is active.",
+        ),
+        Ok(ChatAvatarOutcome::AvaiaUnavailable) => avatar_refusal(
+            ChatAvatarRefusal::AvaiaUnavailable,
+            "Create the Avaia before choosing its chassis.",
+        ),
+        Ok(ChatAvatarOutcome::UnknownModel) => avatar_refusal(
+            ChatAvatarRefusal::UnknownAvatarModel,
+            "That model is not published for this body.",
+        ),
+        Ok(ChatAvatarOutcome::InvalidActionId) => avatar_refusal(
+            ChatAvatarRefusal::InvalidActionId,
+            "The action id is not 32 lowercase hexadecimal characters.",
+        ),
+        Ok(ChatAvatarOutcome::ActionIdReused) => avatar_refusal(
+            ChatAvatarRefusal::ActionIdReused,
+            "That action id already named another action.",
+        ),
+        Ok(ChatAvatarOutcome::ActivationFrozen) => avatar_refusal(
+            ChatAvatarRefusal::ActivationFrozen,
+            "A handoff between clients is under way.",
+        ),
+        Err(error) => {
+            tracing::error!(%error, "Telegram avatar model write failed");
+            avatar_refusal(
+                ChatAvatarRefusal::AvatarUnavailable,
+                "The 3D model could not be stored.",
+            )
+        }
+    }
+}
+
 async fn chat_profile(
     State(host): State<LoginHost>,
     principal: Option<Extension<AuthorizedLoginBot>>,
@@ -607,14 +677,26 @@ async fn chat_profile(
         .await
     {
         Ok(Some(owner)) if section == ChatProfileSection::Bond => {
+            let avatar_model = match host.repository.read_chat_bond_state(&owner, now).await {
+                Ok(state) => state.and_then(|state| state.avatar_model),
+                Err(error) => {
+                    tracing::error!(%error, "reading Telegram Bond state failed");
+                    return no_store_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "profile_unavailable",
+                        "The Bond profile is unavailable.",
+                    );
+                }
+            };
             let profile = owner.public_profile();
-            no_store_json(
-                StatusCode::OK,
-                serde_json::json!({
-                    "pub_dress": profile.pub_dress,
-                    "experience": profile.experience,
-                }),
-            )
+            let mut body = serde_json::json!({
+                "pub_dress": profile.pub_dress,
+                "experience": profile.experience,
+            });
+            if let Some(model) = avatar_model {
+                body["avatar_model"] = serde_json::Value::String(model);
+            }
+            no_store_json(StatusCode::OK, body)
         }
         Ok(Some(owner)) if section == ChatProfileSection::Wallet => {
             match host.repository.read_chat_wallet(&owner, now).await {
@@ -642,6 +724,7 @@ async fn chat_profile(
                                 longitude_e7,
                             }
                         }),
+                        avatar_model: avaia.avatar_model,
                     }),
                 },
             ),
@@ -1295,6 +1378,93 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(error_code(response).await, "location_not_applied");
+    }
+
+    #[tokio::test]
+    async fn chat_avatar_is_signed_bound_and_answers_in_contract_codes() {
+        let url = "sqlite:file:chat-avatar?mode=memory&cache=shared";
+        let _identity = nilxone_identity::IdentityRepository::connect(url)
+            .await
+            .unwrap();
+        let mut shared = host(offline_client(), Some(chat())).await;
+        shared.repository = PublicInfoRepository::connect(url).await.unwrap();
+        LegacyBondMigrationRepository::prepare(shared.repository.clone())
+            .await
+            .unwrap();
+        let repository = shared.repository.clone();
+        let app = router(shared);
+        let choice = |actor: u64, id: &str, body: &str, model: &str| {
+            serde_json::json!({
+                "chat": {"version": 1, "provider": "telegram", "provider_actor_id": actor, "chat_id": actor},
+                "action_id": id.repeat(32), "body": body, "model": model
+            })
+        };
+        let send = |trusted: bool, body: serde_json::Value| {
+            app.clone()
+                .oneshot(bot_request(trusted, CHAT_AVATAR_PATH, body))
+        };
+
+        let response = send(false, choice(42, "a", "bond", "kai-study"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            error_code(response).await,
+            "service_authentication_required"
+        );
+        let response = send(true, choice(42, "a", "bond", "avaia")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error_code(response).await, "unknown_avatar_model");
+        let response = send(true, choice(42, "A", "bond", "kai-study"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error_code(response).await, "invalid_action_id");
+        // A chat with no session chooses nothing.
+        let response = send(true, choice(42, "a", "bond", "kai-study"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            error_code(response).await,
+            "provider_authentication_required"
+        );
+
+        // The active chat of a bound Bond: stored, repeated, read back.
+        let now = i64::try_from(now_unix_seconds().unwrap()).unwrap();
+        repository
+            .seed_active_chat_for_test("test-bot", 7, "0x1owner", now)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let response = send(true, choice(7, "b", "bond", "kai-study"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+        let response = send(true, choice(7, "b", "bond", "sky-study"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(response).await, "action_id_reused");
+        let response = send(true, choice(7, "c", "avaia", "avaia")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(response).await, "avaia_unavailable");
+        let response = app
+            .clone()
+            .oneshot(bot_request(
+                true,
+                CHAT_PROFILE_PATH,
+                serde_json::json!({
+                    "version": 1, "provider": "telegram", "provider_actor_id": 7, "chat_id": 7
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(profile["avatar_model"], "kai-study", "{profile}");
     }
 
     async fn error_code(response: Response) -> String {

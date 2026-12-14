@@ -228,6 +228,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_active_chat_chooses_its_bonds_and_its_avaias_model_and_nothing_else() {
+        use crate::public_info::ChatAvatarOutcome::{
+            AvaiaUnavailable, Inactive, SignInRequired, Stored, UnknownModel,
+        };
+        use nilxone_api::bot_login::ChatAvatarBody::{Avaia, Bond};
+
+        let (store, dir) = store().await;
+        let token = token('a');
+        let profile_id = profile(&store, "subject-a", &token).await;
+        attach(&store, "0x1owner", &profile_id).await;
+        exec(
+            &store,
+            "INSERT INTO telegram_chat_sessions VALUES ('bot', 42, ?)",
+            &[&token],
+        )
+        .await;
+        let repository = &store.repository;
+        let next = std::sync::atomic::AtomicU8::new(0);
+        let next = &next;
+        // Each call is a new press, with an action id of its own.
+        let choose = |bot, actor, body, model| async move {
+            let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            repository
+                .set_chat_avatar_model(bot, actor, &format!("{id:032x}"), body, model, NOW)
+                .await
+                .unwrap()
+        };
+
+        // Signed in but another client is active: nothing is written.
+        assert_eq!(choose("bot", 42, Bond, "kai-study").await, Inactive);
+        exec(
+            &store,
+            "UPDATE product_sessions SET active = 1 WHERE token_hash = ?",
+            &[&token],
+        )
+        .await;
+        assert_eq!(
+            choose("other-bot", 42, Bond, "kai-study").await,
+            SignInRequired
+        );
+        assert_eq!(choose("bot", 99, Bond, "kai-study").await, SignInRequired);
+        assert_eq!(choose("bot", 42, Bond, "avaia").await, UnknownModel);
+        assert_eq!(choose("bot", 42, Bond, "kai-study").await, Stored);
+        assert_eq!(
+            choose("bot", 42, Avaia, "avaia-cleaner").await,
+            AvaiaUnavailable
+        );
+
+        let legacy = IdentityRepository::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("session.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let address = "0x1owner".parse().unwrap();
+        legacy
+            .configure_owned_avaia(
+                &address,
+                &crate::AvaiaPubDress::derive_default(&address),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(choose("bot", 42, Avaia, "sky-study").await, UnknownModel);
+        assert_eq!(choose("bot", 42, Avaia, "avaia-cleaner").await, Stored);
+
+        let owner = repository
+            .restore_session(&token, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = repository
+            .read_chat_bond_state(&owner, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.avatar_model.as_deref(), Some("kai-study"));
+        assert_eq!(
+            state.avaia.unwrap().avatar_model.as_deref(),
+            Some("avaia-cleaner")
+        );
+        assert_eq!(
+            legacy
+                .avaia_avatar_model("0x1owner")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("avaia-cleaner")
+        );
+
+        // An expired session chooses nothing.
+        assert_eq!(
+            repository
+                .set_chat_avatar_model("bot", 42, &"f".repeat(32), Bond, "sky-study", NOW + 600)
+                .await
+                .unwrap(),
+            SignInRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_choice_is_one_action_and_waits_out_a_handoff() {
+        use crate::public_info::ChatAvatarOutcome::{
+            ActionIdReused, ActivationFrozen, InvalidActionId, Stored,
+        };
+        use nilxone_api::{activation::UPLOAD_SECONDS, bot_login::ChatAvatarBody::Bond};
+
+        let (store, _dir) = store().await;
+        let chat = token('a');
+        let profile_id = profile(&store, "subject-a", &chat).await;
+        attach(&store, "0x1owner", &profile_id).await;
+        exec(
+            &store,
+            "INSERT INTO telegram_chat_sessions VALUES ('bot', 42, ?)",
+            &[&chat],
+        )
+        .await;
+        exec(
+            &store,
+            "UPDATE product_sessions SET active = 1 WHERE token_hash = ?",
+            &[&chat],
+        )
+        .await;
+        let repository = &store.repository;
+        let choose = |id: &'static str, model, now| async move {
+            repository
+                .set_chat_avatar_model("bot", 42, &id.repeat(32), Bond, model, now)
+                .await
+                .unwrap()
+        };
+        let model = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT avatar_model FROM identities WHERE pub_dress = '0x1owner'",
+            )
+            .fetch_one(&repository.pool)
+            .await
+            .unwrap()
+        };
+
+        assert_eq!(
+            repository
+                .set_chat_avatar_model("bot", 42, "A-not-hex", Bond, "kai-study", NOW)
+                .await
+                .unwrap(),
+            InvalidActionId
+        );
+        // A, then B; a late delivery of A again answers as A did and leaves B.
+        assert_eq!(choose("a", "kai-study", NOW).await, Stored);
+        assert_eq!(choose("b", "sky-study", NOW).await, Stored);
+        assert_eq!(choose("a", "kai-study", NOW).await, Stored);
+        assert_eq!(model().await.as_deref(), Some("sky-study"));
+        // A's id for another choice is refused and changes nothing.
+        assert_eq!(choose("a", "dasha-study", NOW).await, ActionIdReused);
+        assert_eq!(model().await.as_deref(), Some("sky-study"));
+
+        // Another client asked and the chat approved: the handoff is frozen.
+        let browser = token('b');
+        sqlx::query(
+            "INSERT INTO product_sessions (token_hash, issuer, subject, profile_id, created_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&browser)
+        .bind(ISSUER)
+        .bind("subject-a")
+        .bind(&profile_id)
+        .bind(NOW as i64 - 5)
+        .bind(NOW as i64 + 600)
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+        // A hosted approval hands over at once, so a live freeze of the chat
+        // is a request persisted mid-handoff, as from before an upgrade: the
+        // active chat agreed and the asking client's upload step is running.
+        sqlx::query(
+            "INSERT INTO product_activation_requests \
+             (id, issuer, subject, requester_token_hash, approver_token_hash, requester_label, \
+              approver_label, epoch, status, created_at, deadline, approver_keeps_state) \
+             VALUES (?, ?, 'subject-a', ?, ?, 'Mac · Safari', 'Telegram', 0, 'approved', ?, ?, 1)",
+        )
+        .bind("0".repeat(32))
+        .bind(ISSUER)
+        .bind(&browser)
+        .bind(&chat)
+        .bind(NOW as i64)
+        .bind((NOW + UPLOAD_SECONDS) as i64)
+        .execute(&repository.pool)
+        .await
+        .unwrap();
+        assert_eq!(choose("c", "dasha-study", NOW).await, ActivationFrozen);
+        assert_eq!(
+            choose("c", "dasha-study", NOW + UPLOAD_SECONDS - 1).await,
+            ActivationFrozen
+        );
+        assert_eq!(model().await.as_deref(), Some("sky-study"));
+        // A repeat writes nothing, so it still answers as it did.
+        assert_eq!(choose("b", "sky-study", NOW).await, Stored);
+        // At the step's deadline the freeze has ended, with no read between.
+        assert_eq!(
+            choose("c", "dasha-study", NOW + UPLOAD_SECONDS).await,
+            Stored
+        );
+        assert_eq!(model().await.as_deref(), Some("dasha-study"));
+    }
+
+    #[tokio::test]
     async fn a_live_bound_session_resolves_its_bond() {
         let (store, _dir) = store().await;
         let profile_id = profile(&store, "subject-a", &token('a')).await;

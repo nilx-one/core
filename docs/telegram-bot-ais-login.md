@@ -117,6 +117,44 @@ mode. The check and the write are one statement. Answers: `204` applied,
 of range. Each sender has its own budget of 60 reports a minute, apart from the
 chat's other routes. Neither the coordinate nor the request is logged.
 
+### 3D model
+
+Route: POST /api/v1/telegram/avatar (`nilxone_api::bot_login::CHAT_AVATAR_PATH`),
+behind the same bot-service authentication as login start.
+
+The body is the chat, whose body is dressed (`bond` or `avaia`) and the model:
+
+~~~json
+{"chat":{"version":1,"provider":"telegram","provider_actor_id":42,"chat_id":42},
+ "action_id":"0123456789abcdef0123456789abcdef",
+ "body":"avaia","model":"avaia-cleaner"}
+~~~
+
+The catalogue is Core's: a Bond wears one of `BOND_AVATAR_MODELS`
+(`sky-study`, `dasha-study`, `kai-study`, `dasha-v2-study`), an Avaia one of
+`AVAIA_AVATAR_MODELS` (`avaia`, `avaia-cleaner`), never the other's; the
+identity schema refuses the crossing as well. Core stores the choice only for
+the human Bond the chat's live session is bound to, or that Bond's own Avaia,
+and only while the chat is the owner's active client; the binding, activity
+and the write share one transaction. Answers: `204` stored, `401
+provider_authentication_required` without a live session, `409 chat_inactive`
+while another client is active, `409 avaia_unavailable` before the Avaia
+exists, `409 activation_frozen` while a handoff between clients is under
+way, `422 unknown_avatar_model`, `422 invalid_action_id`, `409
+action_id_reused`, `503 avatar_unavailable`.
+
+A choice is one explicit action of the owner (`docs/client-activation.md`,
+"Hosted actions"). The bot generates `action_id`, 32 lowercase hex, once per
+press and keeps it for every delivery of that press. Core records it in
+`product_hosted_actions` in the transaction that writes, with the digest of
+the choice and no signature. A repeat returns `204` and writes nothing, so a
+late retry of an older press cannot undo a newer one. The same id for another
+choice is `action_id_reused`. The freeze is checked in that transaction too,
+as for every other write. The profile reads
+carry the current choice as `avatar_model` on the Bond and on its Avaia,
+absent while none was made. Each sender has its own budget of 60 choices a
+minute.
+
 ### Progress for the page
 
 Route: GET /api/v1/telegram/login/progress?state=… (public, like the callback).

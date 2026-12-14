@@ -31,9 +31,9 @@ mod hosted_action;
 mod legacy_migration;
 mod telegram_login;
 pub use telegram_login::{
-    TELEGRAM_CHAT_CLIENT_LABEL, TelegramChatSignedIn, TelegramLoginAwaitingConfirmation,
-    TelegramLoginCallback, TelegramLoginError, TelegramLoginProgress,
-    TelegramLoginVerificationError,
+    ChatAvatarOutcome, TELEGRAM_CHAT_CLIENT_LABEL, TelegramChatSignedIn,
+    TelegramLoginAwaitingConfirmation, TelegramLoginCallback, TelegramLoginError,
+    TelegramLoginProgress, TelegramLoginVerificationError,
 };
 
 pub use activation::ActivationError;
@@ -115,6 +115,8 @@ impl AuthenticatedProfile {
 
 pub struct ChatBondState {
     pub seeds: u64,
+    /// The human study the Bond chose; `None` while it chose none.
+    pub avatar_model: Option<String>,
     pub avaia: Option<ChatBondAvaia>,
 }
 
@@ -122,6 +124,8 @@ pub struct ChatBondAvaia {
     pub pub_dress: String,
     pub configured: bool,
     pub location_e7: Option<(i32, i32)>,
+    /// The chassis its owner chose; `None` while none was.
+    pub avatar_model: Option<String>,
 }
 
 /// Why a security event delivery did nothing.
@@ -224,8 +228,10 @@ impl PublicInfoRepository {
         };
         let row = sqlx::query(
             "SELECT COALESCE(w.balance, 0) AS seeds,
+                    i.avatar_model AS bond_avatar_model,
                     a.avaia_pub_dress, a.configuration_state,
-                    l.latitude_e7, l.longitude_e7
+                    l.latitude_e7, l.longitude_e7,
+                    v.avatar_model AS avaia_avatar_model
              FROM product_sessions s
              JOIN legacy_bond_bindings b ON b.profile_id = s.profile_id
              JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
@@ -233,6 +239,8 @@ impl PublicInfoRepository {
              LEFT JOIN bond_seeds w ON w.owner_pub_dress = i.pub_dress
              LEFT JOIN avaia_configuration a ON a.owner_pub_dress = i.pub_dress
              LEFT JOIN avaia_locations l ON l.owner_pub_dress = a.owner_pub_dress
+             LEFT JOIN identities v
+               ON v.owner_pub_dress = i.pub_dress AND v.identity_kind = 'avaia'
              WHERE s.token_hash = ? AND s.expires_at > ?
                AND s.profile_id = ? AND s.issuer = ? AND s.subject = ?",
         )
@@ -257,10 +265,15 @@ impl PublicInfoRepository {
                         pub_dress,
                         configured,
                         location_e7: latitude.zip(longitude),
+                        avatar_model: row.try_get("avaia_avatar_model")?,
                     })
                 })
                 .transpose()?;
-            Ok(ChatBondState { seeds, avaia })
+            Ok(ChatBondState {
+                seeds,
+                avatar_model: row.try_get("bond_avatar_model")?,
+                avaia,
+            })
         })
         .transpose()
     }
