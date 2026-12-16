@@ -31,6 +31,7 @@ mod landmark_map;
 mod landmark_rarity;
 mod market_return;
 mod orb_spill;
+mod provider_award;
 mod provider_binding;
 mod pub_dress;
 mod pub_dress_label;
@@ -123,6 +124,7 @@ pub use orb_spill::{
     cell_orb_count, cell_orb_id, cell_orbs, cell_orbs_rated, orb_count, orb_id, orb_trail,
     orb_trail_via, orb_world, orb_world_wire, rated_orb_award, rated_orb_id, trail_start,
 };
+pub use provider_award::{AwardDecision, AwardSnapshot, decide_first_provider_award};
 pub use provider_binding::{
     DisconnectDecision, DisconnectSnapshot, LinkDecision, LinkSnapshot, MAX_PROVIDER_SUBJECT_BYTES,
     ProviderAccount, ProviderLookupView, ProviderSubject, ProviderSubjectError, ProviderType,
