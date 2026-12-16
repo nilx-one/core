@@ -713,6 +713,19 @@ async fn chat_profile(
                 }
             }
         }
+        Ok(Some(owner)) if section == ChatProfileSection::Memberships => {
+            match host.repository.read_chat_memberships(&owner, now).await {
+                Ok(memberships) => no_store_json(StatusCode::OK, memberships),
+                Err(error) => {
+                    tracing::error!(%error, "reading Telegram memberships failed");
+                    no_store_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "profile_unavailable",
+                        "The memberships are unavailable.",
+                    )
+                }
+            }
+        }
         Ok(Some(owner)) if section == ChatProfileSection::Wallet => {
             match host.repository.read_chat_wallet(&owner, now).await {
                 Ok(wallet) => no_store_json(StatusCode::OK, wallet),
@@ -1567,6 +1580,22 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body, serde_json::json!({"subscription": {"kind": "none"}}));
+        let response = app
+            .clone()
+            .oneshot(bot_request(
+                true,
+                CHAT_PROFILE_PATH,
+                serde_json::json!({
+                    "version": 1, "provider": "telegram", "provider_actor_id": 7, "chat_id": 7,
+                    "section": "memberships"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({"memberships": []}));
     }
 
     async fn error_code(response: Response) -> String {

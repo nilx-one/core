@@ -200,7 +200,7 @@ const CAPABILITIES: &[Capability] = &[
         id: "business.membership",
         core: "business_membership",
         authority: Authority::Session,
-        read: Support::Missing,
+        read: profile("memberships"),
         act: Support::Missing,
     },
     Capability {
