@@ -140,10 +140,12 @@
     },
     {
       "id": "subscription.status",
-      "core": "subscription_status_wire",
+      "core": "subscription_clock",
       "authority": "session",
       "read": {
-        "state": "missing"
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "subscription"
       },
       "act": {
         "state": "missing"

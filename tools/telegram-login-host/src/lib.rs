@@ -700,6 +700,19 @@ async fn chat_profile(
             }
             no_store_json(StatusCode::OK, body)
         }
+        Ok(Some(owner)) if section == ChatProfileSection::Subscription => {
+            match host.repository.read_chat_subscription(&owner, now).await {
+                Ok(subscription) => no_store_json(StatusCode::OK, subscription),
+                Err(error) => {
+                    tracing::error!(%error, "reading Telegram subscription failed");
+                    no_store_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "profile_unavailable",
+                        "The subscription is unavailable.",
+                    )
+                }
+            }
+        }
         Ok(Some(owner)) if section == ChatProfileSection::Wallet => {
             match host.repository.read_chat_wallet(&owner, now).await {
                 Ok(wallet) => no_store_json(StatusCode::OK, wallet),
@@ -1537,6 +1550,23 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(profile["avatar_model"], "kai-study", "{profile}");
+        // The subscription section reads the Core clock; none was bought.
+        let response = app
+            .clone()
+            .oneshot(bot_request(
+                true,
+                CHAT_PROFILE_PATH,
+                serde_json::json!({
+                    "version": 1, "provider": "telegram", "provider_actor_id": 7, "chat_id": 7,
+                    "section": "subscription"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({"subscription": {"kind": "none"}}));
     }
 
     async fn error_code(response: Response) -> String {

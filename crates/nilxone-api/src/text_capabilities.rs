@@ -191,9 +191,9 @@ const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         id: "subscription.status",
-        core: "subscription_status_wire",
+        core: "subscription_clock",
         authority: Authority::Session,
-        read: Support::Missing,
+        read: profile("subscription"),
         act: Support::Missing,
     },
     Capability {

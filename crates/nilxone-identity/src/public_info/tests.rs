@@ -737,3 +737,102 @@ async fn an_older_notification_queue_is_widened_and_keeps_its_rows() {
     after.pool.close().await;
     PublicInfoRepository::connect(&url).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_chat_reads_its_subscription_from_the_core_clock() {
+    let url = "sqlite:file:chat-subscription?mode=memory&cache=shared";
+    let _identity = crate::IdentityRepository::connect(url)
+        .await
+        .expect("identity");
+    let repository = PublicInfoRepository::connect(url)
+        .await
+        .expect("public info");
+    LegacyBondMigrationRepository::prepare(repository.clone())
+        .await
+        .expect("prepare");
+    let now = i64::try_from(NOW).expect("now");
+    repository
+        .seed_active_chat_for_test("test-bot", 7, "0x1owner", now)
+        .await
+        .expect("seed");
+    let owner = repository
+        .restore_telegram_chat_session("test-bot", 7, NOW)
+        .await
+        .expect("restore")
+        .expect("session");
+    let read = || async {
+        repository
+            .read_chat_subscription(&owner, NOW)
+            .await
+            .expect("read")
+            .subscription
+    };
+    // Nothing bought: no clock row.
+    assert_eq!(read().await, Some(ChatSubscription::None));
+
+    let now_ms = NOW * 1000;
+    let store = |json: serde_json::Value| {
+        let pool = repository.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO bond_subscription_clocks(owner_pub_dress, clock_json) VALUES ('0x1owner', ?)
+                 ON CONFLICT(owner_pub_dress) DO UPDATE SET clock_json = excluded.clock_json",
+            )
+            .bind(json.to_string())
+            .execute(&pool)
+            .await
+            .expect("store clock");
+        }
+    };
+    // Exclusive runs first and pauses Special.
+    store(json!({
+        "bond_pub_dress": "0x1owner",
+        "settled_at_ms": now_ms.to_string(),
+        "special_remaining_ms": "5000",
+        "exclusive_remaining_ms": "2000"
+    }))
+    .await;
+    assert_eq!(
+        read().await,
+        Some(ChatSubscription::Active {
+            tier: ChatSubscriptionTier::Exclusive,
+            tier_ends_at_ms: now_ms + 2000,
+            ends_at_ms: now_ms + 7000,
+        })
+    );
+    // Only Special left.
+    store(json!({
+        "bond_pub_dress": "0x1owner",
+        "settled_at_ms": now_ms.to_string(),
+        "special_remaining_ms": "5000",
+        "exclusive_remaining_ms": "0"
+    }))
+    .await;
+    assert_eq!(
+        read().await,
+        Some(ChatSubscription::Active {
+            tier: ChatSubscriptionTier::Special,
+            tier_ends_at_ms: now_ms + 5000,
+            ends_at_ms: now_ms + 5000,
+        })
+    );
+    // Used up.
+    store(json!({
+        "bond_pub_dress": "0x1owner",
+        "settled_at_ms": (now_ms - 9000).to_string(),
+        "special_remaining_ms": "5000",
+        "exclusive_remaining_ms": "0"
+    }))
+    .await;
+    assert_eq!(read().await, Some(ChatSubscription::None));
+    // Another owner's clock, or one from the future, is not a tier.
+    for clock in [
+        json!({"bond_pub_dress": "0x1other", "settled_at_ms": now_ms.to_string(),
+               "special_remaining_ms": "5000", "exclusive_remaining_ms": "0"}),
+        json!({"bond_pub_dress": "0x1owner", "settled_at_ms": (now_ms + 1).to_string(),
+               "special_remaining_ms": "5000", "exclusive_remaining_ms": "0"}),
+    ] {
+        store(clock).await;
+        assert_eq!(read().await, Some(ChatSubscription::Unknown));
+    }
+}
