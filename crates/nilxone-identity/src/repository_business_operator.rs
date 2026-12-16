@@ -133,6 +133,34 @@ impl IdentityRepository {
     /// Lists people or Business Bonds, sorted by their exact binary address.
     /// Avaia and business stations are not human members. In the existing
     /// schema a Business Bond has identity_kind=human AND global role business.
+    /// The active hosted walk routes (`crate::walk_routes`). Read-only.
+    pub async fn operator_walk_routes(
+        &self,
+    ) -> Result<Vec<crate::walk_routes::WalkRouteListing>, RepositoryError> {
+        Ok(crate::walk_routes::listing(&self.pool).await?)
+    }
+
+    /// Approve an operator-verified pedestrian polyline as the route `slug`.
+    pub async fn operator_approve_walk_route(
+        &self,
+        slug: &str,
+        points: Vec<GeoCoordinate>,
+        now: u64,
+    ) -> Result<crate::walk_routes::ApproveOutcome, RepositoryError> {
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        Ok(crate::walk_routes::approve(&self.pool, slug, points, now).await?)
+    }
+
+    /// Retire the active route `slug`; whether one was active.
+    pub async fn operator_retire_walk_route(
+        &self,
+        slug: &str,
+        now: u64,
+    ) -> Result<bool, RepositoryError> {
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        Ok(crate::walk_routes::retire(&self.pool, slug, now).await?)
+    }
+
     pub async fn operator_bonds(
         &self,
         kind: OperatorBondKind,

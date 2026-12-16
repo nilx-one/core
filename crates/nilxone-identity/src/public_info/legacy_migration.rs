@@ -94,6 +94,20 @@ impl LegacyBondMigrationRepository {
         sqlx::raw_sql(include_str!("../../legacy_bond_migration_schema.sql"))
             .execute(&repository.pool)
             .await?;
+        sqlx::raw_sql(crate::walk_routes::SCHEMA)
+            .execute(&repository.pool)
+            .await?;
+        let avaia_locations: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
+             AND name = 'avaia_locations')",
+        )
+        .fetch_one(&repository.pool)
+        .await?;
+        if avaia_locations {
+            sqlx::raw_sql(super::avaia_walk::HOSTED_WALK_GUARD)
+                .execute(&repository.pool)
+                .await?;
+        }
         Ok(Self { repository })
     }
 

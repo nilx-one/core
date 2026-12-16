@@ -1,0 +1,38 @@
+# © 2026 aiaiaiai · aiaiaiai.org
+# SPDX-License-Identifier: MPL-2.0
+
+name: Hosted walk route
+run-name: ${{ inputs.action }} walk route ${{ inputs.route }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: list shows active routes; add approves a verified pedestrian polyline; retire withdraws one
+        required: true
+        default: list
+        type: choice
+        options: [list, add, retire]
+      route:
+        description: Route slug, 1-24 of a-z and _ (add, retire)
+        required: false
+        type: string
+      points:
+        description: Space-separated LATITUDE_E7,LONGITUDE_E7 points, at least two (add)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  packages: write
+  attestations: write
+  id-token: write
+
+jobs:
+  request:
+    uses: ./.github/workflows/identity-operator.yml
+    with:
+      operation: ${{ inputs.action == 'list' && 'list-walk-routes' || format('{0}-walk-route', inputs.action) }}
+      route: ${{ inputs.route }}
+      points: ${{ inputs.points }}

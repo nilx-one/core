@@ -36,6 +36,10 @@ pub struct AvaiaCheckpoint {
     pub active_ms: u64,
     pub progress: AvaiaWalkProgress,
     pub stopped: bool,
+    /// The hosted executor of this run is gone (its lease lapsed, as after a
+    /// process restart) before arrival or stop. Nothing advances it again:
+    /// the owner stops it or starts a new run with it as `previous`.
+    pub interrupted: bool,
 }
 
 struct Authority {
@@ -64,6 +68,7 @@ impl Stored {
             active_ms: self.walk.active_ms(),
             progress: self.walk.progress(),
             stopped: self.observer.is_empty(),
+            interrupted: false,
         }
     }
 
@@ -166,7 +171,75 @@ async fn load(
     .transpose()
 }
 
+/// How long a hosted executor holds its run without a checkpoint. It writes
+/// one at least every five seconds.
+pub const HOSTED_WALK_LEASE_SECONDS: i64 = 15;
+
+/// The lease is on the caller's clock, like every other fence here. Only
+/// the `hosted_walk_guard` trigger, which has no caller, reads SQLite's.
+async fn lease(connection: &mut SqliteConnection, bond: &str, now: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR REPLACE INTO hosted_walk_leases (bond_id, expires_at) VALUES (?, ?)")
+        .bind(bond)
+        .bind(now + HOSTED_WALK_LEASE_SECONDS)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Drops the lease; `Some(held)` says whether it was still live at `now`.
+async fn release(
+    connection: &mut SqliteConnection,
+    bond: &str,
+    now: i64,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("DELETE FROM hosted_walk_leases WHERE bond_id = ? RETURNING expires_at > ?")
+        .bind(bond)
+        .bind(now)
+        .fetch_optional(connection)
+        .await
+}
+
+/// Whether the run's hosted executor has a lease that lapsed by `now`.
+async fn lapsed(
+    connection: &mut SqliteConnection,
+    bond: &str,
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hosted_walk_leases WHERE bond_id = ? AND expires_at <= ?)",
+    )
+    .bind(bond)
+    .bind(now)
+    .fetch_one(connection)
+    .await
+}
+
+/// Legacy Web upserts cannot bypass a live hosted executor. Explicit travel
+/// changes the revision and supersedes the run as before. Installed by
+/// `LegacyBondMigrationRepository::prepare` in a store that also holds the
+/// identity tables; it has no caller, so it reads SQLite's own clock.
+pub(super) const HOSTED_WALK_GUARD: &str = "CREATE TRIGGER IF NOT EXISTS hosted_walk_guard
+ BEFORE UPDATE OF longitude_e7, latitude_e7 ON avaia_locations
+ WHEN NEW.travel_revision = OLD.travel_revision AND EXISTS (
+     SELECT 1 FROM legacy_bond_keys k
+     JOIN hosted_walk_leases l ON l.bond_id = k.bond_id
+     JOIN hosted_avaia_walks w ON w.bond_id = k.bond_id
+     WHERE k.legacy_pub_dress = OLD.owner_pub_dress
+       AND w.travel_revision = OLD.travel_revision
+       AND l.expires_at > unixepoch()
+ ) BEGIN SELECT RAISE(ABORT, 'hosted_walk_active'); END";
+
 impl PublicInfoRepository {
+    /// The operator-approved routes a hosted walk may start on, by slug.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn hosted_walk_routes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, AvaiaWalk>, AvaiaCheckpointError> {
+        Ok(crate::walk_routes::active(&self.pool).await?)
+    }
+
     /// Start a host-planned route at the *published* current position.
     /// The caller must authenticate an explicit eligible destination selection
     /// and a live SPECTATE observer before calling. An expected previous run
@@ -184,6 +257,36 @@ impl PublicInfoRepository {
         walk: &AvaiaWalk,
         now: u64,
     ) -> Result<AvaiaCheckpoint, AvaiaCheckpointError> {
+        self.begin_walk(owner, run_id, previous_run, walk, now, false)
+            .await
+            .map(|(state, _)| state)
+    }
+
+    /// Only the transaction creating this run may launch its executor.
+    ///
+    /// # Errors
+    /// Same authorization and position checks as `start_hosted_avaia_walk`.
+    pub async fn claim_hosted_avaia_walk(
+        &self,
+        owner: &AuthenticatedProfile,
+        run_id: &str,
+        previous_run: Option<&str>,
+        walk: &AvaiaWalk,
+        now: u64,
+    ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
+        self.begin_walk(owner, run_id, previous_run, walk, now, true)
+            .await
+    }
+
+    async fn begin_walk(
+        &self,
+        owner: &AuthenticatedProfile,
+        run_id: &str,
+        previous_run: Option<&str>,
+        walk: &AvaiaWalk,
+        now: u64,
+        exclusive: bool,
+    ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
         if !is_action_id(run_id) || walk.active_ms() != 0 || walk.progress().arrived {
             return Err(AvaiaCheckpointError::Invalid);
         }
@@ -200,7 +303,7 @@ impl PublicInfoRepository {
                 && stored.walk.points() == walk.points()
                 && stored.observer == actor.session
             {
-                return Ok(stored.projection());
+                return Ok((stored.projection(), false));
             }
             return Err(AvaiaCheckpointError::Stale);
         }
@@ -229,13 +332,19 @@ impl PublicInfoRepository {
         .bind(actor.travel_revision)
         .execute(&mut *tx)
         .await?;
+        release(&mut tx, &actor.bond_id, now).await?;
+        if exclusive {
+            lease(&mut tx, &actor.bond_id, now).await?;
+        }
         tx.commit().await?;
-        Ok(AvaiaCheckpoint {
+        let state = AvaiaCheckpoint {
             run_id: run_id.to_owned(),
             active_ms: 0,
             progress: walk.progress(),
             stopped: false,
-        })
+            interrupted: false,
+        };
+        Ok((state, true))
     }
 
     /// Recover the last actually stored checkpoint without advancing time.
@@ -260,8 +369,17 @@ impl PublicInfoRepository {
                 run_id: stored.run_id.clone(),
             });
         }
+        let interrupted = match &current {
+            Some(stored) if !stored.observer.is_empty() && !stored.walk.progress().arrived => {
+                lapsed(&mut tx, &actor.bond_id, now).await?
+            }
+            _ => false,
+        };
         tx.commit().await?;
-        Ok(current.map(|stored| stored.projection()))
+        Ok(current.map(|stored| AvaiaCheckpoint {
+            interrupted,
+            ..stored.projection()
+        }))
     }
 
     /// Persist one actual foreground tick and its derived Avaia coordinate in
@@ -302,6 +420,11 @@ impl PublicInfoRepository {
             .walk
             .advance(active_ms)
             .map_err(|_| AvaiaCheckpointError::Invalid)?;
+        // The immediate transaction excludes other writers during renewal.
+        let held = release(&mut tx, &actor.bond_id, now).await?;
+        if held == Some(false) {
+            return Err(AvaiaCheckpointError::Stale);
+        }
         sqlx::query(
             "UPDATE avaia_locations SET longitude_e7 = ?, latitude_e7 = ?, updated_at = ?
              WHERE owner_pub_dress = ?",
@@ -321,6 +444,9 @@ impl PublicInfoRepository {
         .bind(&actor.bond_id)
         .execute(&mut *tx)
         .await?;
+        if held == Some(true) && !progress.arrived {
+            lease(&mut tx, &actor.bond_id, now).await?;
+        }
         tx.commit().await?;
         Ok(stored.projection())
     }
@@ -350,6 +476,7 @@ impl PublicInfoRepository {
             .bind(&actor.bond_id)
             .execute(&mut *tx)
             .await?;
+        release(&mut tx, &actor.bond_id, now).await?;
         tx.commit().await?;
         stored.observer.clear();
         Ok(stored.projection())

@@ -5,11 +5,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nilxone_identity::{
-    IdentityRepository, PubDress,
+    GeoCoordinate, IdentityRepository, PubDress,
     repository::{
         CreateBusinessOrganizationOutcome, OperatorBondKind, OperatorMemberRole,
         OperatorMembershipOutcome,
     },
+    walk_routes::{self, ApproveOutcome},
 };
 
 enum Command {
@@ -29,6 +30,12 @@ enum Command {
         member: PubDress,
         role: OperatorMemberRole,
     },
+    WalkRoutes,
+    ApproveWalkRoute {
+        slug: String,
+        points: Vec<GeoCoordinate>,
+    },
+    RetireWalkRoute(String),
 }
 
 fn parse(words: &[String]) -> Result<Command, String> {
@@ -45,7 +52,24 @@ fn parse(words: &[String]) -> Result<Command, String> {
             .filter(|id| *id > 0 && id.to_string() == value)
             .ok_or_else(|| "invalid Telegram ID".to_owned())
     };
+    let route = |value: &str| {
+        walk_routes::is_route_slug(value)
+            .then(|| value.to_owned())
+            .ok_or_else(|| "route slug must be 1-24 of a-z and _".to_owned())
+    };
     match args.as_slice() {
+        ["list", "walk-routes"] => Ok(Command::WalkRoutes),
+        ["add-walk-route", slug, points @ ..] if points.len() >= 2 => Ok(Command::ApproveWalkRoute {
+            slug: route(slug)?,
+            points: points
+                .iter()
+                .map(|point| {
+                    walk_routes::parse_point(point)
+                        .ok_or_else(|| "a point is LATITUDE_E7,LONGITUDE_E7".to_owned())
+                })
+                .collect::<Result<_, _>>()?,
+        }),
+        ["retire-walk-route", slug] => Ok(Command::RetireWalkRoute(route(slug)?)),
         ["list", "bonds"] => Ok(Command::List(OperatorBondKind::Human)),
         ["list", "business-bonds"] => Ok(Command::List(OperatorBondKind::Business)),
         ["list", "telegram-admin-recipients", bot_id] => {
@@ -65,7 +89,7 @@ fn parse(words: &[String]) -> Result<Command, String> {
                 _ => return Err("role must be member or owner".into()),
             },
         }),
-        _ => Err("usage: list bonds|business-bonds; list telegram-admin-recipients BOT_ID; verify-telegram-recipient OWNER BOT_ID ACTOR_ID; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner".into()),
+        _ => Err("usage: list bonds|business-bonds; list telegram-admin-recipients BOT_ID; verify-telegram-recipient OWNER BOT_ID ACTOR_ID; create-business BUSINESS OWNER; add-member BUSINESS MEMBER member|owner; list walk-routes; add-walk-route SLUG LAT_E7,LON_E7 LAT_E7,LON_E7...; retire-walk-route SLUG".into()),
     }
 }
 
@@ -86,12 +110,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let read_only = matches!(
         &command,
         Command::List(_)
+            | Command::WalkRoutes
             | Command::TelegramAdminRecipients(_)
             | Command::VerifyTelegramRecipient { .. }
     );
     let repo = IdentityRepository::connect_operator(&url, read_only).await?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let result = match command {
+        Command::WalkRoutes => {
+            serde_json::json!({"routes": repo.operator_walk_routes().await?})
+        }
+        Command::ApproveWalkRoute { slug, points } => {
+            let status = match repo.operator_approve_walk_route(&slug, points, now).await? {
+                ApproveOutcome::Approved => "approved",
+                ApproveOutcome::AlreadyApproved => "already_approved",
+                other => return Err(format!("route approval refused: {other:?}").into()),
+            };
+            serde_json::json!({"status": status, "route": slug})
+        }
+        Command::RetireWalkRoute(slug) => {
+            let status = if repo.operator_retire_walk_route(&slug, now).await? {
+                "retired"
+            } else {
+                "not_active"
+            };
+            serde_json::json!({"status": status, "route": slug})
+        }
         Command::List(kind) => {
             serde_json::json!({"bonds": repo.operator_bonds(kind).await?})
         }
@@ -166,6 +210,37 @@ mod tests {
         ));
         for id in ["0", "-42", "042", "+42", "9223372036854775808"] {
             assert!(command(id).is_err());
+        }
+    }
+
+    #[test]
+    fn a_walk_route_is_a_slug_and_at_least_two_canonical_points() {
+        let words = |line: &str| {
+            line.split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            parse(&words("add-walk-route gate 504000000,305000000 504000000,305010000")),
+            Ok(Command::ApproveWalkRoute { ref slug, ref points }) if slug == "gate" && points.len() == 2
+        ));
+        assert!(matches!(
+            parse(&words("retire-walk-route gate")),
+            Ok(Command::RetireWalkRoute(_))
+        ));
+        assert!(matches!(
+            parse(&words("list walk-routes")),
+            Ok(Command::WalkRoutes)
+        ));
+        for line in [
+            "add-walk-route gate 504000000,305000000",
+            "add-walk-route Gate 504000000,305000000 504000000,305010000",
+            "add-walk-route gate 504000000;305000000 504000000,305010000",
+            "add-walk-route gate 504000000,305000000 x",
+            "retire-walk-route",
+            "retire-walk-route gate extra",
+        ] {
+            assert!(parse(&words(line)).is_err(), "{line}");
         }
     }
 

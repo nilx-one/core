@@ -11,6 +11,7 @@
 //! same Single Active Client rules.
 
 mod authority;
+mod walk;
 
 pub use authority::{Authority, ISSUER};
 
@@ -129,6 +130,7 @@ fn router(host: LoginHost) -> Router {
             .route(CHAT_PROFILE_PATH, post(chat_profile))
             .route(CHAT_LOCATION_PATH, post(chat_location))
             .route(CHAT_AVATAR_PATH, post(chat_avatar))
+            .route(walk::PATH, post(walk::control))
             .route(CHAT_ACTIVATION_PATH, post(chat_activation))
             .route(CHAT_ACTIVATION_ANSWER_PATH, post(chat_activation_answer))
             .route(NOTIFICATIONS_PULL_PATH, post(pull_notifications))
@@ -1378,6 +1380,76 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(error_code(response).await, "location_not_applied");
+    }
+
+    #[tokio::test]
+    async fn hosted_walk_requires_chat_and_advances_without_refresh() {
+        use nilxone_identity::{AvaiaLocation, AvaiaPubDress, DecimalU64, GeoCoordinate, PubDress};
+
+        let url = "sqlite:file:chat-walk?mode=memory&cache=shared";
+        let legacy = nilxone_identity::IdentityRepository::connect(url)
+            .await
+            .unwrap();
+        let mut shared = host(offline_client(), Some(chat())).await;
+        shared.repository = PublicInfoRepository::connect(url).await.unwrap();
+        LegacyBondMigrationRepository::prepare(shared.repository.clone())
+            .await
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        let owner: PubDress = "0x1owner".parse().unwrap();
+        shared
+            .repository
+            .seed_active_chat_for_test("test-bot", 7, owner.as_str(), i64::try_from(now).unwrap())
+            .await
+            .unwrap();
+        legacy
+            .configure_owned_avaia(&owner, &AvaiaPubDress::derive_default(&owner), now)
+            .await
+            .unwrap();
+        let a = GeoCoordinate::new(305_000_000, 504_000_000).unwrap();
+        let b = GeoCoordinate::new(305_000_010, 504_000_000).unwrap();
+        legacy
+            .write_avaia_location(&owner, AvaiaLocation::new(a, DecimalU64::new(now)))
+            .await
+            .unwrap();
+        // The catalogue is data: approved by the operator, read per request.
+        assert_eq!(
+            legacy
+                .operator_approve_walk_route("gate", vec![a, b], now)
+                .await
+                .unwrap(),
+            nilxone_identity::walk_routes::ApproveOutcome::Approved
+        );
+        let app = router(shared);
+        let send = |trusted: bool, command: serde_json::Value| {
+            let body = serde_json::json!({
+                "chat": {"version": 1, "provider": "telegram", "provider_actor_id": 7, "chat_id": 7},
+                "command": command,
+            });
+            app.clone().oneshot(bot_request(trusted, walk::PATH, body))
+        };
+        let start = serde_json::json!({"kind": "start", "route": "gate", "run_id": "a".repeat(32)});
+        let denied = send(false, start.clone()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let accepted = send(true, start).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let location = legacy.read_avaia_location(&owner).await.unwrap().unwrap();
+                if location.coordinate == b {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let read = send(true, serde_json::json!({"kind": "read"}))
+            .await
+            .unwrap();
+        let bytes = to_bytes(read.into_body(), 4096).await.unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state["checkpoint"]["arrived"], true);
     }
 
     #[tokio::test]
