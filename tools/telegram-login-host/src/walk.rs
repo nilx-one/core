@@ -48,7 +48,11 @@ pub(super) async fn control(
     {
         Ok(Some(owner)) => owner,
         Ok(None) => {
-            return no_store_error(StatusCode::UNAUTHORIZED, "sign_in", "Sign in from this chat.");
+            return no_store_error(
+                StatusCode::UNAUTHORIZED,
+                "sign_in",
+                "Sign in from this chat.",
+            );
         }
         Err(_) => return unavailable(),
     };
@@ -99,22 +103,22 @@ pub(super) async fn control(
             }
             no_store_json(StatusCode::OK, body)
         }
-        Err(AvaiaCheckpointError::Session(PublicInfoError::ActivationFrozen)) => {
-            no_store_error(
-                StatusCode::CONFLICT,
-                "activation_frozen",
-                "Handoff in progress.",
-            )
-        }
+        Err(AvaiaCheckpointError::Session(PublicInfoError::ActivationFrozen)) => no_store_error(
+            StatusCode::CONFLICT,
+            "activation_frozen",
+            "Handoff in progress.",
+        ),
         Err(AvaiaCheckpointError::Session(PublicInfoError::SessionInactive)) => {
             no_store_error(StatusCode::CONFLICT, "inactive", "Inactive session.")
         }
         Err(AvaiaCheckpointError::Stale | AvaiaCheckpointError::Superseded { .. }) => {
             no_store_error(StatusCode::CONFLICT, "stale_run", "Reload the route.")
         }
-        Err(AvaiaCheckpointError::Unavailable) => {
-            no_store_error(StatusCode::CONFLICT, "no_position", "No configured position.")
-        }
+        Err(AvaiaCheckpointError::Unavailable) => no_store_error(
+            StatusCode::CONFLICT,
+            "no_position",
+            "No configured position.",
+        ),
         Err(_) => unavailable(),
     }
 }

@@ -250,3 +250,16 @@ async fn external_position_change_and_inactive_session_fence_the_route() {
         ))
     ));
 }
+
+#[tokio::test]
+async fn only_one_delivery_claims_the_hosted_clock() {
+    let (_dir, _url, _legacy, repository, chat, _owner) = setup().await;
+    let walk = route(origin());
+    for expected in [true, false] {
+        let (_, launch) = repository
+            .claim_hosted_avaia_walk(&chat, RUN, None, &walk, NOW)
+            .await
+            .unwrap();
+        assert_eq!(launch, expected);
+    }
+}
