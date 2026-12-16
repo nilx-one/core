@@ -184,6 +184,23 @@ impl PublicInfoRepository {
         walk: &AvaiaWalk,
         now: u64,
     ) -> Result<AvaiaCheckpoint, AvaiaCheckpointError> {
+        self.claim_hosted_avaia_walk(owner, run_id, previous_run, walk, now)
+            .await
+            .map(|(state, _)| state)
+    }
+
+    /// Only the transaction creating this run may launch its executor.
+    ///
+    /// # Errors
+    /// Same authorization and position checks as `start_hosted_avaia_walk`.
+    pub async fn claim_hosted_avaia_walk(
+        &self,
+        owner: &AuthenticatedProfile,
+        run_id: &str,
+        previous_run: Option<&str>,
+        walk: &AvaiaWalk,
+        now: u64,
+    ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
         if !is_action_id(run_id) || walk.active_ms() != 0 || walk.progress().arrived {
             return Err(AvaiaCheckpointError::Invalid);
         }
@@ -200,7 +217,7 @@ impl PublicInfoRepository {
                 && stored.walk.points() == walk.points()
                 && stored.observer == actor.session
             {
-                return Ok(stored.projection());
+                return Ok((stored.projection(), false));
             }
             return Err(AvaiaCheckpointError::Stale);
         }
@@ -230,12 +247,13 @@ impl PublicInfoRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(AvaiaCheckpoint {
+        let state = AvaiaCheckpoint {
             run_id: run_id.to_owned(),
             active_ms: 0,
             progress: walk.progress(),
             stopped: false,
-        })
+        };
+        Ok((state, true))
     }
 
     /// Recover the last actually stored checkpoint without advancing time.

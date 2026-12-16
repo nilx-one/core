@@ -11,6 +11,7 @@
 //! same Single Active Client rules.
 
 mod authority;
+mod walk;
 
 pub use authority::{Authority, ISSUER};
 
@@ -129,6 +130,7 @@ fn router(host: LoginHost) -> Router {
             .route(CHAT_PROFILE_PATH, post(chat_profile))
             .route(CHAT_LOCATION_PATH, post(chat_location))
             .route(CHAT_AVATAR_PATH, post(chat_avatar))
+            .route(walk::PATH, post(walk::control))
             .route(CHAT_ACTIVATION_PATH, post(chat_activation))
             .route(CHAT_ACTIVATION_ANSWER_PATH, post(chat_activation_answer))
             .route(NOTIFICATIONS_PULL_PATH, post(pull_notifications))
