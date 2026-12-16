@@ -19,6 +19,7 @@ pub mod public_info;
 pub mod rate_limit;
 pub mod telegram_bot_signature;
 pub mod telegram_init_data;
+pub mod walk_routes;
 pub mod repository {
     include!("repository.rs");
     include!("repository_admin_roles.rs");

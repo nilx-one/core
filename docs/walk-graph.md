@@ -134,20 +134,34 @@ selects an operator-approved route by name, with a unique run ID and the
 previous run ID shown to the owner. Only the creating transaction launches
 the executor. The hosted client remains active when Telegram is minimized.
 Stop, arrival, losing authority or process termination ends progression.
-Reopening never reconstructs time. An interrupted route can be stopped.
+Reopening never reconstructs time. A read reports a run whose executor lease
+lapsed before arrival or stop as `interrupted`; it never advances again, and
+the owner stops it or starts a new run with it as `previous`.
 A superseded route supplies only its replacement fence on the next read.
 
-`TELEGRAM_WALK_ROUTES` is an optional JSON object mapping lowercase route
-slugs to prevalidated pedestrian polylines in the Core GeoCoordinate format.
-Each point has canonical decimal strings for longitude_e7 and latitude_e7.
-Only routes starting at the exact published position appear. Missing or
-invalid configuration disables starts. This pilot does not compute a route
-from an arbitrary location. Verify access, map coverage and endpoints before
-provisioning. Do not use player location records as a public catalog.
+The catalogue is data in the product store (`hosted_walk_routes`,
+`nilxone_identity::walk_routes`), not deployment configuration. The login host
+reads the active routes on every request, so approving or retiring a route needs
+no deploy or restart. An operator runs **Hosted walk route** in this repository:
+- `list` shows the active routes;
+- `add` approves a slug (1–24 of `a`–`z` and `_`) with at least two
+  space-separated `LATITUDE_E7,LONGITUDE_E7` points;
+- `retire` withdraws one.
+
+Then **Identity operator** in aiaiaiai-org/infra executes that request once
+against the production store, as for other operator actions.
+
+An active route is immutable: retire it before approving other points under
+the same slug. At most twelve are active. Only routes starting at the exact
+published position appear. An empty catalogue disables starts, never stops.
+This pilot does not compute a route from an arbitrary location. Verify access,
+map coverage and endpoints before approval. Do not use player location
+records as a catalogue.
 
 Every five seconds (or sooner at the endpoint), the executor checkpoints
-active elapsed time. An exclusive SQLite lease blocks legacy coordinate
-upserts during execution. Explicit travel supersedes the walk. Stop and
+active elapsed time. An exclusive lease, held on the host's clock,
+blocks legacy coordinate upserts during execution through the
+`hosted_walk_guard` trigger, which schema preparation installs. Explicit travel supersedes the walk. Stop and
 arrival release the lease. After process loss it expires within 15 seconds.
 A stale Web client may show a generic write failure. Live acceptance must
 verify this behavior and refresh the Web position before publishing again.

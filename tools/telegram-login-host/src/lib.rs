@@ -91,7 +91,6 @@ struct LoginHost {
     chat: Option<Arc<ChatSignIn>>,
     /// Per-process only; each replica has its own budget.
     attempts: AttemptLimiter,
-    routes: Arc<walk::Catalog>,
 }
 
 /// Login start, and with `chat` the callback and confirmation too. Without
@@ -108,7 +107,6 @@ pub fn authenticated_router(
         authority: authority.clone(),
         chat: chat.map(Arc::new),
         attempts: AttemptLimiter::default(),
-        routes: Arc::new(walk::catalog()),
     };
     let callback = host.chat.is_some().then(|| public_router(host.clone()));
     let authenticated = router(host).route_layer(axum::middleware::from_fn_with_state(
@@ -1123,7 +1121,6 @@ mod tests {
             authority: Authority::from_bot_token("123456:test-bot-token").unwrap(),
             chat: chat.map(Arc::new),
             attempts: AttemptLimiter::default(),
-            routes: Arc::default(),
         }
     }
 
@@ -1415,8 +1412,14 @@ mod tests {
             .write_avaia_location(&owner, AvaiaLocation::new(a, DecimalU64::new(now)))
             .await
             .unwrap();
-        let raw = serde_json::json!({"gate": [a, b]}).to_string();
-        shared.routes = Arc::new(walk::parse_catalog(&raw).unwrap());
+        // The catalogue is data: approved by the operator, read per request.
+        assert_eq!(
+            legacy
+                .operator_approve_walk_route("gate", vec![a, b], now)
+                .await
+                .unwrap(),
+            nilxone_identity::walk_routes::ApproveOutcome::Approved
+        );
         let app = router(shared);
         let send = |trusted: bool, command: serde_json::Value| {
             let body = serde_json::json!({

@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::*;
-use nilxone_contracts::{AvaiaWalk, GeoCoordinate};
+use nilxone_contracts::GeoCoordinate;
 use nilxone_identity::public_info::{
     AuthenticatedProfile, AvaiaCheckpoint, AvaiaCheckpointError, PublicInfoError,
 };
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub(super) const PATH: &str = "/api/v1/telegram/walk";
@@ -56,6 +55,13 @@ pub(super) async fn control(
         }
         Err(_) => return unavailable(),
     };
+    // Operator-approved, immutable pedestrian polylines, read per request:
+    // a new route is data, not a deploy. Never take coordinates or a clock
+    // from Telegram. An empty catalogue disables starts, never stops.
+    let routes = match repo.hosted_walk_routes().await {
+        Ok(routes) => routes,
+        Err(_) => return unavailable(),
+    };
     let mut launch = false;
     let mut superseded = None;
     let result = match request.command {
@@ -71,7 +77,7 @@ pub(super) async fn control(
             run_id,
             previous,
         } => {
-            let Some(walk) = host.routes.get(&route) else {
+            let Some(walk) = routes.get(&route) else {
                 return no_store_error(StatusCode::CONFLICT, "no_route", "Route unavailable.");
             };
             if previous.as_deref() == Some(&run_id) {
@@ -105,8 +111,7 @@ pub(super) async fn control(
                     Err(_) => return unavailable(),
                 },
             };
-            let routes: Vec<_> = host
-                .routes
+            let routes: Vec<_> = routes
                 .iter()
                 .filter(|(_, walk)| Some(walk.progress().coordinate) == position)
                 .map(|(name, _)| name)
@@ -120,6 +125,7 @@ pub(super) async fn control(
                     "remaining_ms": state.progress.remaining_ms,
                     "arrived": state.progress.arrived,
                     "stopped": state.stopped,
+                    "interrupted": state.interrupted,
                 })),
             });
             if let (true, Some(state)) = (launch, checkpoint) {
@@ -145,37 +151,6 @@ pub(super) async fn control(
         ),
         Err(_) => unavailable(),
     }
-}
-
-// Operator-approved, immutable pedestrian polylines. Never take coordinates
-// or a clock from Telegram. Missing catalog disables starts, never stops.
-pub(super) type Catalog = BTreeMap<String, AvaiaWalk>;
-
-pub(super) fn catalog() -> Catalog {
-    let raw = std::env::var("TELEGRAM_WALK_ROUTES").unwrap_or_default();
-    parse_catalog(&raw).unwrap_or_default()
-}
-
-pub(super) fn parse_catalog(raw: &str) -> Option<Catalog> {
-    if raw.len() > 65_536 {
-        return None;
-    }
-    let routes: BTreeMap<String, Vec<GeoCoordinate>> = serde_json::from_str(raw).ok()?;
-    if routes.len() > 12 {
-        return None;
-    }
-    routes
-        .into_iter()
-        .map(|(name, points)| {
-            if name.is_empty()
-                || name.len() > 24
-                || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-            {
-                return None;
-            }
-            Some((name, AvaiaWalk::from_points(points).ok()?))
-        })
-        .collect()
 }
 
 async fn execute(repo: PublicInfoRepository, owner: AuthenticatedProfile, state: AvaiaCheckpoint) {
@@ -213,17 +188,7 @@ fn unavailable() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, GeoCoordinate, parse_catalog};
-
-    #[test]
-    fn only_valid_catalog_routes_are_eligible() {
-        let a = GeoCoordinate::new(305_000_000, 504_000_000).unwrap();
-        let b = GeoCoordinate::new(305_010_000, 504_000_000).unwrap();
-        let raw = serde_json::json!({"gate": [a, b]}).to_string();
-        assert_eq!(parse_catalog(&raw).unwrap()["gate"].points(), &[a, b]);
-        assert!(parse_catalog(&raw.replace("gate", "/stop")).is_none());
-        assert!(parse_catalog(r#"{"gate":[]}"#).is_none());
-    }
+    use super::Command;
 
     #[test]
     fn never_accept_geometry_or_elapsed_time_from_chat() {

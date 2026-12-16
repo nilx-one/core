@@ -21,6 +21,12 @@ on:
         required: false
         default: member
         type: string
+      route:
+        description: Walk route slug (add/retire walk route)
+        type: string
+      points:
+        description: Space-separated LATITUDE_E7,LONGITUDE_E7 points (add walk route)
+        type: string
 
 permissions:
   contents: read
@@ -83,6 +89,8 @@ jobs:
           BUSINESS: ${{ inputs.business }}
           MEMBER: ${{ inputs.member }}
           ROLE: ${{ inputs.role }}
+          ROUTE: ${{ inputs.route }}
+          POINTS: ${{ inputs.points }}
         run: |
           set -Eeuo pipefail
           case "$OPERATION" in
@@ -94,6 +102,14 @@ jobs:
             add-member)
               test -n "$BUSINESS" && test -n "$MEMBER"
               args=(add-member "$BUSINESS" "$MEMBER" "$ROLE") ;;
+            list-walk-routes) args=(list walk-routes) ;;
+            add-walk-route)
+              test -n "$ROUTE" && test -n "$POINTS"
+              read -r -a points <<< "$POINTS"
+              args=(add-walk-route "$ROUTE" "${points[@]}") ;;
+            retire-walk-route)
+              test -n "$ROUTE"
+              args=(retire-walk-route "$ROUTE") ;;
             *) exit 1 ;;
           esac
           bundle/nilxone-identity-operator --validate "${args[@]}" > bundle/request.json

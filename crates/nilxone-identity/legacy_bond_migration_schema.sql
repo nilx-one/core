@@ -92,8 +92,8 @@ CREATE TABLE IF NOT EXISTS hosted_avaia_walks (
     travel_revision INTEGER NOT NULL CHECK (travel_revision >= 0)
 ) STRICT;
 
--- A live chat executor renews this lease every five seconds. The guard
--- trigger is installed only in a combined store on first explicit claim.
+-- A live chat executor renews this lease at least every five seconds, on the
+-- caller's clock. The guard trigger is installed by prepare (avaia_walk.rs).
 CREATE TABLE IF NOT EXISTS hosted_walk_leases (
     bond_id TEXT PRIMARY KEY NOT NULL REFERENCES hosted_avaia_walks(bond_id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL

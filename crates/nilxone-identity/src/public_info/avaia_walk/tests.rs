@@ -284,3 +284,63 @@ async fn legacy_publication_waits_for_the_hosted_writer() {
         .unwrap();
     legacy.write_avaia_location(&owner, location).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_lapsed_executor_reads_as_interrupted_and_never_advances_again() {
+    let (_dir, _url, _legacy, repository, chat, _owner) = setup().await;
+    let walk = route(origin());
+    repository
+        .claim_hosted_avaia_walk(&chat, RUN, None, &walk, NOW)
+        .await
+        .unwrap();
+    let live = repository
+        .read_hosted_avaia_walk(&chat, NOW + 5)
+        .await
+        .unwrap();
+    assert!(!live.unwrap().interrupted);
+
+    // The process that held the run is gone: no checkpoint renewed the lease.
+    let late = NOW + HOSTED_WALK_LEASE_SECONDS as u64;
+    let gone = repository
+        .read_hosted_avaia_walk(&chat, late)
+        .await
+        .unwrap();
+    let gone = gone.unwrap();
+    assert!(gone.interrupted && !gone.stopped && !gone.progress.arrived);
+    assert!(matches!(
+        repository
+            .advance_hosted_avaia_walk(&chat, RUN, 1000, late)
+            .await,
+        Err(AvaiaCheckpointError::Stale)
+    ));
+
+    // The owner can still stop it, or replace it with the run as `previous`.
+    let stopped = repository
+        .stop_hosted_avaia_walk(&chat, RUN, late)
+        .await
+        .unwrap();
+    assert!(stopped.stopped && !stopped.interrupted);
+    let (_, launch) = repository
+        .claim_hosted_avaia_walk(&chat, NEXT, Some(RUN), &walk, late)
+        .await
+        .unwrap();
+    assert!(launch);
+    let next = repository
+        .read_hosted_avaia_walk(&chat, late)
+        .await
+        .unwrap();
+    assert!(!next.unwrap().interrupted);
+}
+
+#[tokio::test]
+async fn the_guard_is_schema_not_a_side_effect_of_the_first_walk() {
+    let (_dir, _url, _legacy, repository, _chat, _owner) = setup().await;
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'trigger' AND name = 'hosted_walk_guard')",
+    )
+    .fetch_one(&repository.pool)
+    .await
+    .unwrap();
+    assert!(installed);
+}
