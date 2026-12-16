@@ -166,6 +166,29 @@ async fn load(
     .transpose()
 }
 
+async fn lease(connection: &mut SqliteConnection, bond: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO hosted_walk_leases (bond_id, expires_at)
+         VALUES (?, unixepoch() + 15)",
+    )
+    .bind(bond)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn release(
+    connection: &mut SqliteConnection,
+    bond: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM hosted_walk_leases WHERE bond_id = ? RETURNING expires_at > unixepoch()",
+    )
+    .bind(bond)
+    .fetch_optional(connection)
+    .await
+}
+
 impl PublicInfoRepository {
     /// Start a host-planned route at the *published* current position.
     /// The caller must authenticate an explicit eligible destination selection
@@ -184,7 +207,7 @@ impl PublicInfoRepository {
         walk: &AvaiaWalk,
         now: u64,
     ) -> Result<AvaiaCheckpoint, AvaiaCheckpointError> {
-        self.claim_hosted_avaia_walk(owner, run_id, previous_run, walk, now)
+        self.begin_walk(owner, run_id, previous_run, walk, now, false)
             .await
             .map(|(state, _)| state)
     }
@@ -200,6 +223,19 @@ impl PublicInfoRepository {
         previous_run: Option<&str>,
         walk: &AvaiaWalk,
         now: u64,
+    ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
+        self.begin_walk(owner, run_id, previous_run, walk, now, true)
+            .await
+    }
+
+    async fn begin_walk(
+        &self,
+        owner: &AuthenticatedProfile,
+        run_id: &str,
+        previous_run: Option<&str>,
+        walk: &AvaiaWalk,
+        now: u64,
+        exclusive: bool,
     ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
         if !is_action_id(run_id) || walk.active_ms() != 0 || walk.progress().arrived {
             return Err(AvaiaCheckpointError::Invalid);
@@ -246,6 +282,26 @@ impl PublicInfoRepository {
         .bind(actor.travel_revision)
         .execute(&mut *tx)
         .await?;
+        release(&mut tx, &actor.bond_id).await?;
+        if exclusive {
+            // Legacy Web upserts cannot bypass this guard. Explicit travel
+            // changes the revision and supersedes the run as before.
+            sqlx::query(
+                "CREATE TRIGGER IF NOT EXISTS hosted_walk_guard
+                 BEFORE UPDATE OF longitude_e7, latitude_e7 ON avaia_locations
+                 WHEN NEW.travel_revision = OLD.travel_revision AND EXISTS (
+                     SELECT 1 FROM legacy_bond_keys k
+                     JOIN hosted_walk_leases l ON l.bond_id = k.bond_id
+                     JOIN hosted_avaia_walks w ON w.bond_id = k.bond_id
+                     WHERE k.legacy_pub_dress = OLD.owner_pub_dress
+                       AND w.travel_revision = OLD.travel_revision
+                       AND l.expires_at > unixepoch()
+                 ) BEGIN SELECT RAISE(ABORT, 'hosted_walk_active'); END",
+            )
+            .execute(&mut *tx)
+            .await?;
+            lease(&mut tx, &actor.bond_id).await?;
+        }
         tx.commit().await?;
         let state = AvaiaCheckpoint {
             run_id: run_id.to_owned(),
@@ -320,6 +376,11 @@ impl PublicInfoRepository {
             .walk
             .advance(active_ms)
             .map_err(|_| AvaiaCheckpointError::Invalid)?;
+        // The immediate transaction excludes other writers during renewal.
+        let held = release(&mut tx, &actor.bond_id).await?;
+        if held == Some(false) {
+            return Err(AvaiaCheckpointError::Stale);
+        }
         sqlx::query(
             "UPDATE avaia_locations SET longitude_e7 = ?, latitude_e7 = ?, updated_at = ?
              WHERE owner_pub_dress = ?",
@@ -339,6 +400,9 @@ impl PublicInfoRepository {
         .bind(&actor.bond_id)
         .execute(&mut *tx)
         .await?;
+        if held == Some(true) && !progress.arrived {
+            lease(&mut tx, &actor.bond_id).await?;
+        }
         tx.commit().await?;
         Ok(stored.projection())
     }
@@ -368,6 +432,7 @@ impl PublicInfoRepository {
             .bind(&actor.bond_id)
             .execute(&mut *tx)
             .await?;
+        release(&mut tx, &actor.bond_id).await?;
         tx.commit().await?;
         stored.observer.clear();
         Ok(stored.projection())

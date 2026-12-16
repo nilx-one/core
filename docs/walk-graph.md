@@ -99,7 +99,7 @@ The native helper is an implementation building block; Telegram Gateway
 authorization, durable checkpoint ownership and Web/Wasm parity integration
 remain separate delivery steps.
 
-### Hosted-device checkpoint (dormant)
+### Hosted-device checkpoint
 
 A trusted foreground route executor can use the private
 `PublicInfoRepository::{start,read,advance,stop}_hosted_avaia_walk` methods.
@@ -126,13 +126,36 @@ It does not create a second public location.
   new start replans from the last published position. No Bond location,
   attendance, visit, inventory, payment or BondChain record is mutated.
 
-This is not a live command or a background scheduler. The host still needs
-catalog authorization, a single foreground runtime with an observed clock,
-an active observer lifecycle, typed Gateway commands, and a shared Web
-publication path. The legacy Web writer does not respect this run fence;
-do not enable concurrent legacy Web walking and hosted checkpoint execution
-until that cutover is verified. A moved position never proves real-world
-presence. No rollout follows from installing this additive schema.
+### Telegram hosted SPECTATE
+
+The signed login host accepts `POST /api/v1/telegram/walk` with private chat
+evidence and one command. Read and stop never start a clock. A fresh start
+selects an operator-approved route by name, with a unique run ID and the
+previous run ID shown to the owner. Only the creating transaction launches
+the executor. The hosted client remains active when Telegram is minimized.
+Stop, arrival, losing authority or process termination ends progression.
+Reopening never reconstructs time. An interrupted route can be stopped.
+A superseded route supplies only its replacement fence on the next read.
+
+`TELEGRAM_WALK_ROUTES` is an optional JSON object mapping lowercase route
+slugs to prevalidated pedestrian polylines in the Core GeoCoordinate format.
+Each point has canonical decimal strings for longitude_e7 and latitude_e7.
+Only routes starting at the exact published position appear. Missing or
+invalid configuration disables starts. This pilot does not compute a route
+from an arbitrary location. Verify access, map coverage and endpoints before
+provisioning. Do not use player location records as a public catalog.
+
+Every five seconds (or sooner at the endpoint), the executor checkpoints
+active elapsed time. An exclusive SQLite lease blocks legacy coordinate
+upserts during execution. Explicit travel supersedes the walk. Stop and
+arrival release the lease. After process loss it expires within 15 seconds.
+A stale Web client may show a generic write failure. Live acceptance must
+verify this behavior and refresh the Web position before publishing again.
+
+Before activation, run against a test Bond and a verified route in the shared
+store. Check duplicate start, progress with chat minimized, stop, stale
+callbacks, process loss, and endpoint arrival. Confirm no Bond movement,
+visit or interaction records. A real Telegram run requires separate rollout.
 
 ---
 

@@ -263,3 +263,24 @@ async fn only_one_delivery_claims_the_hosted_clock() {
         assert_eq!(launch, expected);
     }
 }
+
+#[tokio::test]
+async fn legacy_publication_waits_for_the_hosted_writer() {
+    let (_dir, _url, legacy, repository, chat, owner) = setup().await;
+    repository
+        .claim_hosted_avaia_walk(&chat, RUN, None, &route(origin()), NOW)
+        .await
+        .unwrap();
+    let location = AvaiaLocation::new(origin(), DecimalU64::new(NOW + 2));
+    assert!(legacy.write_avaia_location(&owner, location).await.is_err());
+    repository
+        .advance_hosted_avaia_walk(&chat, RUN, 1000, NOW + 1)
+        .await
+        .unwrap();
+    assert!(legacy.write_avaia_location(&owner, location).await.is_err());
+    repository
+        .stop_hosted_avaia_walk(&chat, RUN, NOW + 2)
+        .await
+        .unwrap();
+    legacy.write_avaia_location(&owner, location).await.unwrap();
+}

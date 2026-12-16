@@ -57,8 +57,15 @@ pub(super) async fn control(
         Err(_) => return unavailable(),
     };
     let mut launch = false;
+    let mut superseded = None;
     let result = match request.command {
-        Command::Read {} => repo.read_hosted_avaia_walk(&owner, now).await,
+        Command::Read {} => match repo.read_hosted_avaia_walk(&owner, now).await {
+            Err(AvaiaCheckpointError::Superseded { run_id }) => {
+                superseded = Some(run_id);
+                Ok(None)
+            }
+            other => other,
+        },
         Command::Start {
             route,
             run_id,
@@ -88,8 +95,25 @@ pub(super) async fn control(
     };
     match result {
         Ok(checkpoint) => {
+            let position = match &checkpoint {
+                Some(state) => Some(state.progress.coordinate),
+                None => match repo.read_chat_bond_state(&owner, now).await {
+                    Ok(state) => state
+                        .and_then(|s| s.avaia)
+                        .and_then(|a| a.location_e7)
+                        .and_then(|(lat, lon)| GeoCoordinate::new(lon, lat).ok()),
+                    Err(_) => return unavailable(),
+                },
+            };
+            let routes: Vec<_> = host
+                .routes
+                .iter()
+                .filter(|(_, walk)| Some(walk.progress().coordinate) == position)
+                .map(|(name, _)| name)
+                .collect();
             let body = serde_json::json!({
-                "routes": host.routes.keys().collect::<Vec<_>>(),
+                "routes": routes,
+                "superseded": superseded,
                 "checkpoint": checkpoint.as_ref().map(|state| serde_json::json!({
                     "run_id": state.run_id,
                     "remaining_mm": state.progress.remaining_mm,
