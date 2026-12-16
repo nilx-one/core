@@ -42,6 +42,7 @@ mod spoken_line;
 mod subscription;
 mod subscription_clock;
 mod version;
+mod world_content;
 mod xping_engine;
 
 pub use avaia_drive::{
@@ -151,6 +152,12 @@ pub use subscription::{
 };
 pub use subscription_clock::{SubscriptionClock, SubscriptionClockError};
 pub use version::{ContractVersion, VersionError};
+pub use world_content::{
+    ArtifactRef, CATALOG_ID_MAX, CatalogId, LANDMARK_DESCRIPTION_MAX, LANDMARK_NAME_MAX,
+    LOCALE_MAX, Landmark, LandmarkKind, LandmarkSummary, LandmarkSummaryParts, MODEL_PATH_MAX,
+    ModelAsset, Monument, MonumentKind, MonumentSummary, SOURCE_REF_MAX, SOURCES_MAX,
+    WORLD_CONTENT_VERSION, WorldContent, WorldContentError,
+};
 
 /// Normative Core contract version implemented by this workspace.
 pub const CONTRACT_VERSION: &str = "0.1.0";
