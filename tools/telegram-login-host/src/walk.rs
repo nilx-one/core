@@ -8,7 +8,7 @@ use nilxone_identity::public_info::{
 };
 use std::time::Duration;
 
-pub(super) const PATH: &str = "/api/v1/telegram/walk";
+pub(super) const PATH: &str = nilxone_api::bot_login::CHAT_WALK_PATH;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
