@@ -68,5 +68,6 @@ pub mod finds;
 pub mod market;
 pub mod security_events;
 pub mod telegram_gateway;
+pub mod text_capabilities;
 pub mod value;
 pub mod wallet;

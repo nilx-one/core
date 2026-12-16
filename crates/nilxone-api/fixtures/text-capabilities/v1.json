@@ -1,0 +1,199 @@
+{
+  "version": 1,
+  "capabilities": [
+    {
+      "id": "bond.profile",
+      "core": "public_profile",
+      "authority": "session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "bond"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "bond.progression",
+      "core": "experience",
+      "authority": "session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "bond"
+      },
+      "act": {
+        "state": "not_applicable"
+      }
+    },
+    {
+      "id": "bond.search",
+      "core": "pub_dress",
+      "authority": "public",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "not_applicable"
+      }
+    },
+    {
+      "id": "bond.location",
+      "core": "bond_location",
+      "authority": "active_session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "supported",
+        "route": "/api/v1/telegram/location"
+      }
+    },
+    {
+      "id": "session.activation",
+      "core": "client_activation",
+      "authority": "session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/activation"
+      },
+      "act": {
+        "state": "supported",
+        "route": "/api/v1/telegram/activation/answer"
+      }
+    },
+    {
+      "id": "avaia.profile",
+      "core": "avaia_state",
+      "authority": "session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "avaia"
+      },
+      "act": {
+        "state": "not_applicable"
+      }
+    },
+    {
+      "id": "avaia.model",
+      "core": "avatar_model",
+      "authority": "active_session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "avaia"
+      },
+      "act": {
+        "state": "supported",
+        "route": "/api/v1/telegram/avatar"
+      }
+    },
+    {
+      "id": "avaia.needs",
+      "core": "avaia_life",
+      "authority": "session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "avaia.walk",
+      "core": "hosted_avaia_walk",
+      "authority": "active_session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/walk"
+      },
+      "act": {
+        "state": "supported",
+        "route": "/api/v1/telegram/walk"
+      }
+    },
+    {
+      "id": "wallet.seeds",
+      "core": "seeds_ledger",
+      "authority": "session",
+      "read": {
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "wallet"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "inventory.containers",
+      "core": "inventory_wire",
+      "authority": "session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "subscription.status",
+      "core": "subscription_status_wire",
+      "authority": "session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "business.membership",
+      "core": "business_membership",
+      "authority": "session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "xping.job",
+      "core": "xping_engine",
+      "authority": "active_session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "missing"
+      }
+    },
+    {
+      "id": "bond_chain.commitment",
+      "core": "bond_chain",
+      "authority": "active_session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "denied",
+        "reason": "signing_device_required"
+      }
+    },
+    {
+      "id": "walk.routes",
+      "core": "walk_routes",
+      "authority": "session",
+      "read": {
+        "state": "missing"
+      },
+      "act": {
+        "state": "denied",
+        "reason": "operator_only"
+      }
+    }
+  ]
+}

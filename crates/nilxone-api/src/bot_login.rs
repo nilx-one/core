@@ -332,6 +332,10 @@ refusals! {
 /// Signed Telegram live location report for the active Bond.
 pub const CHAT_LOCATION_PATH: &str = "/api/v1/telegram/location";
 
+/// Signed start, progress and stop of a hosted Avaia walk on an approved
+/// route (`docs/walk-graph.md`).
+pub const CHAT_WALK_PATH: &str = "/api/v1/telegram/walk";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatLocationReport {
