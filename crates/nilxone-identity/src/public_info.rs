@@ -7,7 +7,11 @@
 
 use std::{str::FromStr, time::Duration};
 
-use nilxone_api::bot_login::{ChatSeedsEntry, ChatSeedsEntryKind, ChatWalletProfile};
+use nilxone_api::bot_login::{
+    ChatSeedsEntry, ChatSeedsEntryKind, ChatSubscription, ChatSubscriptionProfile,
+    ChatSubscriptionTier, ChatWalletProfile,
+};
+use nilxone_contracts::SubscriptionClock;
 use serde::Serialize;
 use sqlx::{
     Row, SqlitePool,
@@ -363,6 +367,56 @@ impl PublicInfoRepository {
             }
         }
         Ok(wallet)
+    }
+
+    /// The owner's subscription from the stored Core clock, bound to the
+    /// session that authorized the read. A Bond without a clock has none; a
+    /// clock that does not parse, belongs to someone else or runs backwards
+    /// reads as `Unknown`, never as a tier. `now` is in seconds.
+    pub async fn read_chat_subscription(
+        &self,
+        owner: &AuthenticatedProfile,
+        now: u64,
+    ) -> Result<ChatSubscriptionProfile, PublicInfoError> {
+        let mut profile = ChatSubscriptionProfile { subscription: None };
+        let (Some(session), Ok(now_s), Some(now_ms)) =
+            (&owner.session, i64::try_from(now), now.checked_mul(1000))
+        else {
+            return Ok(profile);
+        };
+        let row = sqlx::query(
+            "SELECT i.pub_dress, c.clock_json
+             FROM product_sessions s
+             JOIN legacy_bond_bindings b ON b.profile_id = s.profile_id
+             JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
+             JOIN identities i ON i.pub_dress = k.legacy_pub_dress AND i.identity_kind = 'human'
+             LEFT JOIN bond_subscription_clocks c ON c.owner_pub_dress = i.pub_dress
+             WHERE s.token_hash = ? AND s.expires_at > ?
+               AND s.profile_id = ? AND s.issuer = ? AND s.subject = ?",
+        )
+        .bind(session)
+        .bind(now_s)
+        .bind(&owner.profile.profile_id)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(profile);
+        };
+        let pub_dress: String = row.try_get("pub_dress")?;
+        // No clock row: nothing was ever bought. A row that does not parse,
+        // or names another owner, is unknown rather than a tier.
+        profile.subscription = Some(match row.try_get::<Option<String>, _>("clock_json")? {
+            None => ChatSubscription::None,
+            Some(json) => serde_json::from_str::<SubscriptionClock>(&json)
+                .ok()
+                .filter(|clock| clock.bond_pub_dress == pub_dress)
+                .map_or(ChatSubscription::Unknown, |clock| {
+                    chat_subscription(&clock, now_ms)
+                }),
+        });
+        Ok(profile)
     }
 
     /// Discovery only. Possessing this public id grants no write access.
@@ -1196,3 +1250,33 @@ impl PublicInfoService {
 
 #[cfg(test)]
 mod tests;
+
+/// Projects a stored clock at `now_ms`: Exclusive runs first and pauses
+/// Special, exactly as `SubscriptionClock::snapshot` decides.
+fn chat_subscription(clock: &SubscriptionClock, now_ms: u64) -> ChatSubscription {
+    let Ok(settled) = clock.advance(now_ms) else {
+        return ChatSubscription::Unknown;
+    };
+    let exclusive = settled.exclusive_remaining_ms.get();
+    let special = settled.special_remaining_ms.get();
+    let (tier, running) = if exclusive > 0 {
+        (ChatSubscriptionTier::Exclusive, exclusive)
+    } else if special > 0 {
+        (ChatSubscriptionTier::Special, special)
+    } else {
+        return ChatSubscription::None;
+    };
+    match (
+        now_ms.checked_add(running),
+        now_ms
+            .checked_add(exclusive)
+            .and_then(|end| end.checked_add(special)),
+    ) {
+        (Some(tier_ends_at_ms), Some(ends_at_ms)) => ChatSubscription::Active {
+            tier,
+            tier_ends_at_ms,
+            ends_at_ms,
+        },
+        _ => ChatSubscription::Unknown,
+    }
+}

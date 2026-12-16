@@ -174,6 +174,7 @@ pub enum ChatProfileSection {
     Bond,
     Avaia,
     Wallet,
+    Subscription,
 }
 
 /// Existing clients may omit the section to read the Bond projection.
@@ -228,6 +229,43 @@ pub struct ChatAvaiaLocation {
 pub struct ChatWalletProfile {
     pub seeds: Option<u64>,
     pub recent: Vec<ChatSeedsEntry>,
+}
+
+/// The `subscription` section: the owner's Special or Exclusive, read from
+/// the same Core subscription clock the Web account page uses.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChatSubscriptionProfile {
+    /// `None` when the chat's session has no bound Bond.
+    pub subscription: Option<ChatSubscription>,
+}
+
+/// One Bond's subscription, as of the read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatSubscription {
+    /// The stored clock could not be read; say so, do not guess.
+    Unknown,
+    /// No Special or Exclusive time remains.
+    None,
+    /// A tier is running now.
+    Active {
+        /// The running tier. Exclusive pauses Special, so only one runs.
+        tier: ChatSubscriptionTier,
+        /// When the running tier ends, Unix milliseconds.
+        tier_ends_at_ms: u64,
+        /// When all held time ends, paused Special included.
+        ends_at_ms: u64,
+    },
+}
+
+/// A subscription tier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSubscriptionTier {
+    /// Special.
+    Special,
+    /// Exclusive.
+    Exclusive,
 }
 
 /// A recorded movement of Seeds, without payment, find or location identifiers.
