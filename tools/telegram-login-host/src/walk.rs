@@ -64,13 +64,13 @@ pub(super) async fn control(
             run_id,
             previous,
         } => {
-            let Some(walk) = catalog().remove(&route) else {
+            let Some(walk) = host.routes.get(&route) else {
                 return no_store_error(StatusCode::CONFLICT, "no_route", "Route unavailable.");
             };
             if previous.as_deref() == Some(&run_id) {
                 return no_store_error(StatusCode::CONFLICT, "stale_run", "Reload the route.");
             }
-            repo.claim_hosted_avaia_walk(&owner, &run_id, previous.as_deref(), &walk, now)
+            repo.claim_hosted_avaia_walk(&owner, &run_id, previous.as_deref(), walk, now)
                 .await
                 .map(|(state, created)| {
                     launch = created;
@@ -89,7 +89,7 @@ pub(super) async fn control(
     match result {
         Ok(checkpoint) => {
             let body = serde_json::json!({
-                "routes": catalog().into_keys().collect::<Vec<_>>(),
+                "routes": host.routes.keys().collect::<Vec<_>>(),
                 "checkpoint": checkpoint.as_ref().map(|state| serde_json::json!({
                     "run_id": state.run_id,
                     "remaining_mm": state.progress.remaining_mm,
@@ -125,12 +125,14 @@ pub(super) async fn control(
 
 // Operator-approved, immutable pedestrian polylines. Never take coordinates
 // or a clock from Telegram. Missing catalog disables starts, never stops.
-fn catalog() -> BTreeMap<String, AvaiaWalk> {
+pub(super) type Catalog = BTreeMap<String, AvaiaWalk>;
+
+pub(super) fn catalog() -> Catalog {
     let raw = std::env::var("TELEGRAM_WALK_ROUTES").unwrap_or_default();
     parse_catalog(&raw).unwrap_or_default()
 }
 
-fn parse_catalog(raw: &str) -> Option<BTreeMap<String, AvaiaWalk>> {
+pub(super) fn parse_catalog(raw: &str) -> Option<Catalog> {
     if raw.len() > 65_536 {
         return None;
     }
