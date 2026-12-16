@@ -175,6 +175,7 @@ pub enum ChatProfileSection {
     Avaia,
     Wallet,
     Subscription,
+    Memberships,
 }
 
 /// Existing clients may omit the section to read the Bond projection.
@@ -237,6 +238,23 @@ pub struct ChatWalletProfile {
 pub struct ChatSubscriptionProfile {
     /// `None` when the chat's session has no bound Bond.
     pub subscription: Option<ChatSubscription>,
+}
+
+/// The `memberships` section: the owner's own Business Bond memberships,
+/// never anyone else's.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChatMembershipsProfile {
+    /// `None` when the chat's session has no bound Bond.
+    pub memberships: Option<Vec<ChatMembership>>,
+}
+
+/// One membership in a Business Bond.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChatMembership {
+    /// The Business Bond's public address.
+    pub business: String,
+    /// The Core role value, e.g. `owner` or `member`. Roles are not ranked.
+    pub role: String,
 }
 
 /// One Bond's subscription, as of the read.

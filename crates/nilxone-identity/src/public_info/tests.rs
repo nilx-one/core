@@ -836,3 +836,89 @@ async fn a_chat_reads_its_subscription_from_the_core_clock() {
         assert_eq!(read().await, Some(ChatSubscription::Unknown));
     }
 }
+
+#[tokio::test]
+async fn a_chat_lists_only_its_own_business_memberships() {
+    let url = "sqlite:file:chat-memberships?mode=memory&cache=shared";
+    let identity = crate::IdentityRepository::connect(url)
+        .await
+        .expect("identity");
+    let repository = PublicInfoRepository::connect(url)
+        .await
+        .expect("public info");
+    LegacyBondMigrationRepository::prepare(repository.clone())
+        .await
+        .expect("prepare");
+    let now = i64::try_from(NOW).expect("now");
+    repository
+        .seed_active_chat_for_test("test-bot", 7, "0x1owner", now)
+        .await
+        .expect("seed");
+    let owner = repository
+        .restore_telegram_chat_session("test-bot", 7, NOW)
+        .await
+        .expect("restore")
+        .expect("session");
+    let read = || async {
+        repository
+            .read_chat_memberships(&owner, NOW)
+            .await
+            .expect("read")
+            .memberships
+    };
+    assert_eq!(read().await, Some(Vec::new()));
+
+    for (name, id) in [
+        ("0x1market", 201),
+        ("0x1agency", 202),
+        ("0x1former", 203),
+        ("0x1other", 204),
+    ] {
+        let address: PubDress = name.parse().expect("address");
+        identity
+            .register(&address, &crate::ProviderIdentity::telegram(id), 100)
+            .await
+            .expect("register");
+    }
+    for name in ["0x1market", "0x1agency"] {
+        identity
+            .set_role(
+                &name.parse().expect("address"),
+                crate::BondAccessRole::Business,
+            )
+            .await
+            .expect("business");
+    }
+    for (business, member, role) in [
+        ("0x1market", "0x1owner", "owner"),
+        ("0x1agency", "0x1owner", "member"),
+        // No longer a business: not listed, as on the Web.
+        ("0x1former", "0x1owner", "maintainer"),
+        // Someone else's membership is never listed.
+        ("0x1market", "0x1other", "member"),
+    ] {
+        sqlx::query(
+            "INSERT INTO business_memberships(business_pub_dress, member_pub_dress, role, created_at)
+             VALUES (?, ?, ?, 100)",
+        )
+        .bind(business)
+        .bind(member)
+        .bind(role)
+        .execute(&repository.pool)
+        .await
+        .expect("membership");
+    }
+    assert_eq!(
+        read().await,
+        Some(vec![
+            ChatMembership {
+                business: "0x1agency".to_owned(),
+                role: "member".to_owned()
+            },
+            ChatMembership {
+                business: "0x1market".to_owned(),
+                role: "owner".to_owned()
+            },
+        ])
+    );
+}

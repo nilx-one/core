@@ -8,8 +8,8 @@
 use std::{str::FromStr, time::Duration};
 
 use nilxone_api::bot_login::{
-    ChatSeedsEntry, ChatSeedsEntryKind, ChatSubscription, ChatSubscriptionProfile,
-    ChatSubscriptionTier, ChatWalletProfile,
+    ChatMembership, ChatMembershipsProfile, ChatSeedsEntry, ChatSeedsEntryKind, ChatSubscription,
+    ChatSubscriptionProfile, ChatSubscriptionTier, ChatWalletProfile,
 };
 use nilxone_contracts::SubscriptionClock;
 use serde::Serialize;
@@ -416,6 +416,57 @@ impl PublicInfoRepository {
                     chat_subscription(&clock, now_ms)
                 }),
         });
+        Ok(profile)
+    }
+
+    /// The owner's own Business Bond memberships, bound to the session that
+    /// authorized the read, with the same filter as the Web listing: only
+    /// businesses that still hold the business role. `now` is in seconds.
+    pub async fn read_chat_memberships(
+        &self,
+        owner: &AuthenticatedProfile,
+        now: u64,
+    ) -> Result<ChatMembershipsProfile, PublicInfoError> {
+        let mut profile = ChatMembershipsProfile { memberships: None };
+        let (Some(session), Ok(now)) = (&owner.session, i64::try_from(now)) else {
+            return Ok(profile);
+        };
+        let rows = sqlx::query(
+            "WITH owner AS (
+                SELECT i.pub_dress
+                FROM product_sessions s
+                JOIN legacy_bond_bindings b ON b.profile_id = s.profile_id
+                JOIN legacy_bond_keys k ON k.bond_id = b.bond_id
+                JOIN identities i ON i.pub_dress = k.legacy_pub_dress AND i.identity_kind = 'human'
+                WHERE s.token_hash = ? AND s.expires_at > ?
+                  AND s.profile_id = ? AND s.issuer = ? AND s.subject = ?
+             )
+             SELECT m.business_pub_dress, m.role
+             FROM owner o
+             LEFT JOIN business_memberships m ON m.member_pub_dress = o.pub_dress
+                AND EXISTS (
+                    SELECT 1 FROM identities bi
+                    JOIN bond_roles r ON r.pub_dress = bi.pub_dress AND r.role = 'business'
+                    WHERE bi.pub_dress = m.business_pub_dress AND bi.identity_kind = 'human'
+                )
+             ORDER BY m.business_pub_dress COLLATE BINARY",
+        )
+        .bind(session)
+        .bind(now)
+        .bind(&owner.profile.profile_id)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let memberships = profile.memberships.get_or_insert_with(Vec::new);
+            if let Some(business) = row.try_get::<Option<String>, _>("business_pub_dress")? {
+                memberships.push(ChatMembership {
+                    business,
+                    role: row.try_get("role")?,
+                });
+            }
+        }
         Ok(profile)
     }
 

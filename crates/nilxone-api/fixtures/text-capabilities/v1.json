@@ -156,7 +156,9 @@
       "core": "business_membership",
       "authority": "session",
       "read": {
-        "state": "missing"
+        "state": "supported",
+        "route": "/api/v1/telegram/profile",
+        "section": "memberships"
       },
       "act": {
         "state": "missing"
