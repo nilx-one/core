@@ -514,7 +514,7 @@ impl IdentityRepository {
         )
         .fetch_one(&mut *transaction)
         .await?;
-        // 0048 replaces the human catalogue outright; a database that already
+        // 0049 replaces the human catalogue outright; a database that already
         // carries it never runs the earlier rebuilds again.
         let current = schema.contains("'eva-study'");
         if !current && !schema.contains("'dasha-v2-study'") {
@@ -530,7 +530,7 @@ impl IdentityRepository {
                 .await?;
         }
         if !current {
-            sqlx::raw_sql(include_str!("../migrations/0048_eva_adam_avatar_models.sql"))
+            sqlx::raw_sql(include_str!("../migrations/0049_eva_adam_avatar_models.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }
