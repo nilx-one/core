@@ -13,7 +13,6 @@ pub enum XpingSeedsRepairRefusal {
     Engine(nilxone_contracts::XpingEngineError),
 }
 
-#[cfg(test)]
 impl IdentityRepository {
     /// Internal settlement adapter only. The host authenticates Market and
     /// verifies the settled receipt. Bind it again to the active buyer here.
@@ -84,6 +83,7 @@ impl IdentityRepository {
         Ok((engine, ion))
     }
 
+    #[cfg(test)]
     /// Test-only: this Bond's starter credit was issued earlier (and spent),
     /// so a fixture's balance is exactly what the test funded.
     pub(crate) async fn mark_starter_seeds_issued_for_test(&self, owner: &str) -> Result<(), RepositoryError> {
