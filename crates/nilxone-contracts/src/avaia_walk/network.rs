@@ -166,6 +166,30 @@ mod tests {
     }
 
     #[test]
+    fn shorter_branch_wins_even_when_the_detour_is_listed_first() {
+        let start = point(0, 0);
+        let fork = point(100, 0);
+        let detour = point(200, 2000);
+        let end = point(300, 0);
+        let gate = point(400, 0);
+        let last = AvaiaWalk::from_points(vec![end, gate]).unwrap();
+        let routes = BTreeMap::from([
+            (
+                "detour".into(),
+                AvaiaWalk::from_points(vec![start, detour, end]).unwrap(),
+            ),
+            (
+                "direct".into(),
+                AvaiaWalk::from_points(vec![start, fork, end]).unwrap(),
+            ),
+            ("gate".into(), last),
+        ]);
+        let options = reachable_walks(&routes, start);
+        assert_eq!(options["gate"].points(), &[start, fork, end, gate]);
+        assert_eq!(options["detour"].points(), &[start, detour, end]);
+    }
+
+    #[test]
     fn geometric_crossings_are_not_junctions() {
         let a = point(-100, 0);
         let b = point(100, 0);
