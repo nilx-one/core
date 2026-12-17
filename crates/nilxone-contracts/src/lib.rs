@@ -61,7 +61,7 @@ pub use avaia_proximity::{
 pub use avaia_pub_dress::{AvaiaPubDress, AvaiaPubDressError};
 pub use avaia_walk::{
     AVAIA_WALK_SPEED_MM_PER_SECOND, AvaiaWalk, AvaiaWalkError, AvaiaWalkProgress,
-    MAX_WALK_ROUTE_MM, MAX_WALK_ROUTE_POINTS,
+    MAX_WALK_ROUTE_MM, MAX_WALK_ROUTE_POINTS, reachable_walks,
 };
 pub use backpack::{Backpack, Carries, Carry, Placed, Size, size_of};
 pub use business_membership::{BusinessCreatorRole, BusinessMemberRole};
