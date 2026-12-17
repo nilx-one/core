@@ -15,6 +15,75 @@ pub enum XpingSeedsRepairRefusal {
 
 #[cfg(test)]
 impl IdentityRepository {
+    /// Internal settlement adapter only. The host authenticates Market and
+    /// verifies the settled receipt. Bind it again to the active buyer here.
+    pub async fn grant_xping_ion(
+        &self,
+        owner: &PubDress,
+        active_session_hash: &[u8],
+        now_ms: u64,
+        order: &str,
+        buyer: &[u8],
+        digester: &crate::SecretDigester,
+    ) -> Result<bool, RepositoryError> {
+        if order.is_empty() || order.len() > 128 || !order.bytes().all(|b| b.is_ascii_graphic()) {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !spend_actor_session_active_in(&mut tx, owner, active_session_hash, now_ms / 1000).await? {
+            return Ok(false);
+        }
+        let subject: Vec<u8> = sqlx::query_scalar(
+            "SELECT s.subject FROM identity_subjects s JOIN identities i USING (pub_dress)
+             WHERE s.pub_dress = ? AND i.identity_kind = 'human'",
+        ).bind(owner.as_str()).fetch_one(&mut *tx).await?;
+        let hex: String = subject.iter().map(|byte| format!("{byte:02x}")).collect();
+        if digester.digest("market-pairwise-subject-v1", &hex).as_slice() != buyer {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO xping_ion (subject, market_order) VALUES (?, ?) ON CONFLICT DO NOTHING")
+            .bind(&subject).bind(order).execute(&mut *tx).await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM xping_ion WHERE subject = ? AND market_order = ?)",
+        ).bind(subject).bind(order).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(valid)
+    }
+
+    pub async fn equip_xping_ion(
+        &self,
+        owner: &PubDress,
+        active_session_hash: &[u8],
+        now_ms: u64,
+        equipped: bool,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !spend_actor_session_active_in(&mut tx, owner, active_session_hash, now_ms / 1000).await? {
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE xping_ion SET equipped = ?
+             WHERE subject = (SELECT subject FROM identity_subjects WHERE pub_dress = ?)",
+        ).bind(equipped).bind(owner.as_str()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    /// None = unowned. A stored false means the original engine is selected.
+    pub async fn xping_loadout(
+        &self, owner: &PubDress, now_ms: u64,
+    ) -> Result<(nilxone_contracts::XpingEngine, Option<bool>), RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        let ion = xping_ion_in(&mut tx, owner).await?;
+        let engine = if ion == Some(true) {
+            nilxone_contracts::XpingEngine::new(now_ms)
+        } else {
+            read_xping_engine_in(&mut tx, owner, now_ms).await?
+        };
+        tx.commit().await?;
+        Ok((engine, ion))
+    }
+
     /// Test-only: this Bond's starter credit was issued earlier (and spent),
     /// so a fixture's balance is exactly what the test funded.
     pub(crate) async fn mark_starter_seeds_issued_for_test(&self, owner: &str) -> Result<(), RepositoryError> {
@@ -43,6 +112,9 @@ impl IdentityRepository {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !spend_actor_session_active_in(&mut tx, owner, active_session_hash, now_ms / 1000).await? {
             return Ok(Err(XpingSeedsRepairRefusal::SessionChanged));
+        }
+        if xping_ion_in(&mut tx, owner).await? == Some(true) {
+            return Ok(Err(XpingSeedsRepairRefusal::Engine(nilxone_contracts::XpingEngineError::Full)));
         }
         credit_starter_seeds_in(&mut tx, owner, now_ms).await?;
 
@@ -98,6 +170,9 @@ impl IdentityRepository {
         change: impl FnOnce(nilxone_contracts::XpingEngine) -> Result<nilxone_contracts::XpingEngine, E>,
     ) -> Result<Result<nilxone_contracts::XpingEngine, E>, RepositoryError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if xping_ion_in(&mut transaction, owner).await? == Some(true) {
+            return Ok(Ok(nilxone_contracts::XpingEngine::new(now_ms)));
+        }
         let current = read_xping_engine_in(&mut transaction, owner, now_ms).await?;
         let next = match change(current) {
             Ok(next) => next,
@@ -128,11 +203,17 @@ impl IdentityRepository {
         owner: &PubDress,
         now_ms: u64,
     ) -> Result<nilxone_contracts::XpingEngine, RepositoryError> {
-        let mut transaction = self.pool.begin().await?;
-        let engine = read_xping_engine_in(&mut transaction, owner, now_ms).await?;
-        transaction.commit().await?;
-        Ok(engine)
+        Ok(self.xping_loadout(owner, now_ms).await?.0)
     }
+}
+
+async fn xping_ion_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &PubDress,
+) -> Result<Option<bool>, RepositoryError> {
+    Ok(sqlx::query_scalar(
+        "SELECT equipped FROM xping_ion JOIN identity_subjects USING (subject) WHERE pub_dress = ?",
+    ).bind(owner.as_str()).fetch_optional(&mut **tx).await?)
 }
 
 async fn read_xping_engine_in(
@@ -168,6 +249,33 @@ async fn read_xping_engine_in(
 mod product_session_tests {
     use super::XpingSeedsRepairRefusal;
     use crate::{ProviderIdentity, PubDress};
+
+    #[tokio::test]
+    async fn ion_is_buyer_bound_and_preserves_the_stored_engine() {
+        let (repo, _dir) = super::product_session_testing::file_repository().await;
+        let sky: PubDress = "0x1sky".parse().unwrap();
+        repo.register(&sky, &ProviderIdentity::telegram(7), 100).await.unwrap();
+        super::product_session_testing::attach(&repo, "0x1sky", true).await;
+        let session = &super::product_session_testing::TOKEN;
+        let now = 5_000_000;
+        let key = crate::NativeAuthConfig::new([1u8; 64], [2u8; 64]).unwrap().secret_digester();
+        let buyer = repo.market_pairwise_subject(sky.as_str(), &key).await.unwrap();
+        let original = repo.change_xping_engine(&sky, now, |engine| engine.force(10_000, now))
+            .await.unwrap().unwrap();
+        assert!(!repo.equip_xping_ion(&sky, session, now, true).await.unwrap());
+        assert!(!repo.grant_xping_ion(&sky, session, now, "o1", &[0; 32], &key).await.unwrap());
+        assert!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap());
+        let full = nilxone_contracts::XpingEngine::new(now);
+        assert_eq!(repo.xping_loadout(&sky, now).await.unwrap(), (full, Some(true)));
+        assert_eq!(repo.change_xping_engine(&sky, now, |engine| engine.force(60_000, now))
+            .await.unwrap().unwrap(), full);
+        assert!(matches!(repo.repair_xping_with_seeds(&sky, session, original, now).await.unwrap(),
+            Err(XpingSeedsRepairRefusal::Engine(nilxone_contracts::XpingEngineError::Full))));
+        assert!(repo.equip_xping_ion(&sky, session, now, false).await.unwrap());
+        assert!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap());
+        assert!(!repo.grant_xping_ion(&sky, session, now, "o2", &buyer, &key).await.unwrap());
+        assert_eq!(repo.xping_loadout(&sky, now).await.unwrap(), (original, Some(false)));
+    }
 
     #[tokio::test]
     async fn only_the_active_attached_product_session_may_repair() {

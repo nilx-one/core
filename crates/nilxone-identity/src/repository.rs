@@ -396,6 +396,9 @@ impl IdentityRepository {
         sqlx::raw_sql(include_str!("../migrations/0046_ais_special_recipients.sql"))
             .execute(&mut *address_transaction)
             .await?;
+        sqlx::raw_sql(include_str!("../migrations/0048_xping_ion.sql"))
+            .execute(&mut *address_transaction)
+            .await?;
         address_transaction.commit().await?;
         Ok(())
     }
