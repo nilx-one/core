@@ -19,14 +19,26 @@ fn inside(a: GeoCoordinate, b: GeoCoordinate, p: GeoCoordinate, length: u32) -> 
     }
     let mut low = 0;
     let mut high = length;
-    let increasing = key(a) < key(b);
+    // Both components of displacement are monotone, even when the
+    // longitude stalls while latitude changes in the opposite direction.
+    let displacement = |point: GeoCoordinate| {
+        (
+            point.longitude_e7().abs_diff(a.longitude_e7()),
+            point.latitude_e7().abs_diff(a.latitude_e7()),
+        )
+    };
+    let target = displacement(p);
+    let end = displacement(b);
+    if target.0 > end.0 || target.1 > end.1 {
+        return false;
+    }
     while low < high {
         let mid = low + (high - low) / 2;
         let sample = interpolate(a, b, mid, length);
         if sample == p {
             return true;
         }
-        if (key(sample) < key(p)) == increasing {
+        if displacement(sample) < target {
             low = mid + 1;
         } else {
             high = mid;
@@ -59,7 +71,10 @@ pub fn reachable_walks(
     if !edges.contains_key(&start) && interior.len() == 1 {
         for b in interior.values() {
             if let Ok(leg) = AvaiaWalk::from_points(vec![origin, *b]) {
-                edges.insert(start, vec![(key(*b), leg.progress().remaining_mm)]);
+                edges
+                    .entry(start)
+                    .or_default()
+                    .push((key(*b), leg.progress().remaining_mm));
             }
         }
     }
@@ -84,13 +99,19 @@ pub fn reachable_walks(
             result.insert(name.clone(), approved.clone());
             continue;
         }
-        let mut node = key(*approved.points.last().expect("validated walk"));
+        let Some(&destination) = approved.points.last() else {
+            continue;
+        };
+        let mut node = key(destination);
         let mut path = Vec::new();
         while node != start && path.len() < MAX_WALK_ROUTE_POINTS {
             let Some(&(_, parent)) = best.get(&node) else {
                 break;
             };
-            path.push(GeoCoordinate::new(node.0, node.1).expect("validated vertex"));
+            let Ok(vertex) = GeoCoordinate::new(node.0, node.1) else {
+                break;
+            };
+            path.push(vertex);
             node = parent;
         }
         if node == start && !path.is_empty() {
@@ -128,6 +149,20 @@ mod tests {
         assert_eq!(reachable_walks(&routes, a)["gate"].points(), &[a, b, c]);
         assert!(reachable_walks(&routes, c).is_empty());
         assert!(reachable_walks(&routes, point(-1, 1)).is_empty());
+    }
+
+    #[test]
+    fn mixed_direction_interpolation_preserves_every_interior_checkpoint() {
+        let start = point(0, 400);
+        let end = point(2, 0);
+        let walk = AvaiaWalk::from_points(vec![start, end]).unwrap();
+        let length = walk.progress().remaining_mm;
+        for offset in 1..length {
+            let position = interpolate(start, end, offset, length);
+            if position != start && position != end {
+                assert!(inside(start, end, position, length));
+            }
+        }
     }
 
     #[test]

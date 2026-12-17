@@ -229,6 +229,7 @@ pub(super) const HOSTED_WALK_GUARD: &str = "CREATE TRIGGER IF NOT EXISTS hosted_
        AND l.expires_at > unixepoch()
  ) BEGIN SELECT RAISE(ABORT, 'hosted_walk_active'); END";
 
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Planned(&'a AvaiaWalk),
     Destination(&'a str),
