@@ -291,7 +291,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(choose("bot", 42, Avaia, "sky-study").await, UnknownModel);
+        assert_eq!(choose("bot", 42, Avaia, "adam-study").await, UnknownModel);
         assert_eq!(choose("bot", 42, Avaia, "avaia-cleaner").await, Stored);
 
         let owner = repository
@@ -321,7 +321,7 @@ mod tests {
         // An expired session chooses nothing.
         assert_eq!(
             repository
-                .set_chat_avatar_model("bot", 42, &"f".repeat(32), Bond, "sky-study", NOW + 600)
+                .set_chat_avatar_model("bot", 42, &"f".repeat(32), Bond, "adam-study", NOW + 600)
                 .await
                 .unwrap(),
             SignInRequired
@@ -376,12 +376,12 @@ mod tests {
         );
         // A, then B; a late delivery of A again answers as A did and leaves B.
         assert_eq!(choose("a", "kai-study", NOW).await, Stored);
-        assert_eq!(choose("b", "sky-study", NOW).await, Stored);
+        assert_eq!(choose("b", "adam-study", NOW).await, Stored);
         assert_eq!(choose("a", "kai-study", NOW).await, Stored);
-        assert_eq!(model().await.as_deref(), Some("sky-study"));
+        assert_eq!(model().await.as_deref(), Some("adam-study"));
         // A's id for another choice is refused and changes nothing.
-        assert_eq!(choose("a", "dasha-study", NOW).await, ActionIdReused);
-        assert_eq!(model().await.as_deref(), Some("sky-study"));
+        assert_eq!(choose("a", "eva-study", NOW).await, ActionIdReused);
+        assert_eq!(model().await.as_deref(), Some("adam-study"));
 
         // Another client asked and the chat approved: the handoff is frozen.
         let browser = token('b');
@@ -416,20 +416,17 @@ mod tests {
         .execute(&repository.pool)
         .await
         .unwrap();
-        assert_eq!(choose("c", "dasha-study", NOW).await, ActivationFrozen);
+        assert_eq!(choose("c", "eva-study", NOW).await, ActivationFrozen);
         assert_eq!(
-            choose("c", "dasha-study", NOW + UPLOAD_SECONDS - 1).await,
+            choose("c", "eva-study", NOW + UPLOAD_SECONDS - 1).await,
             ActivationFrozen
         );
-        assert_eq!(model().await.as_deref(), Some("sky-study"));
+        assert_eq!(model().await.as_deref(), Some("adam-study"));
         // A repeat writes nothing, so it still answers as it did.
-        assert_eq!(choose("b", "sky-study", NOW).await, Stored);
+        assert_eq!(choose("b", "adam-study", NOW).await, Stored);
         // At the step's deadline the freeze has ended, with no read between.
-        assert_eq!(
-            choose("c", "dasha-study", NOW + UPLOAD_SECONDS).await,
-            Stored
-        );
-        assert_eq!(model().await.as_deref(), Some("dasha-study"));
+        assert_eq!(choose("c", "eva-study", NOW + UPLOAD_SECONDS).await, Stored);
+        assert_eq!(model().await.as_deref(), Some("eva-study"));
     }
 
     #[tokio::test]

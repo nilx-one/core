@@ -131,7 +131,7 @@ The body is the chat, whose body is dressed (`bond` or `avaia`) and the model:
 ~~~
 
 The catalogue is Core's: a Bond wears one of `BOND_AVATAR_MODELS`
-(`sky-study`, `dasha-study`, `kai-study`, `dasha-v2-study`), an Avaia one of
+(`eva-study`, `adam-study`, `kai-study`), an Avaia one of
 `AVAIA_AVATAR_MODELS` (`avaia`, `avaia-cleaner`), never the other's; the
 identity schema refuses the crossing as well. Core stores the choice only for
 the human Bond the chat's live session is bound to, or that Bond's own Avaia,

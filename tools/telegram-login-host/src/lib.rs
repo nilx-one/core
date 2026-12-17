@@ -1540,7 +1540,7 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
-        let response = send(true, choice(7, "b", "bond", "sky-study"))
+        let response = send(true, choice(7, "b", "bond", "adam-study"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
