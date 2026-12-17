@@ -7,10 +7,25 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XpingSeedsRepairRefusal {
+    IonEquipped,
     SessionChanged,
     StaleEngine,
     InsufficientSeeds,
     Engine(nilxone_contracts::XpingEngineError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IonGrant {
+    Granted,
+    AlreadyOwned,
+    OrderBoundElsewhere,
+    SecondPayment,
+    Revoked,
+    Refused,
+}
+
+fn ion_engine(now_ms: u64) -> nilxone_contracts::XpingEngine {
+    nilxone_contracts::XpingEngine::new(now_ms)
 }
 
 impl IdentityRepository {
@@ -24,29 +39,42 @@ impl IdentityRepository {
         order: &str,
         buyer: &[u8],
         digester: &crate::SecretDigester,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<IonGrant, RepositoryError> {
         if order.is_empty() || order.len() > 128 || !order.bytes().all(|b| b.is_ascii_graphic()) {
-            return Ok(false);
+            return Ok(IonGrant::Refused);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !spend_actor_session_active_in(&mut tx, owner, active_session_hash, now_ms / 1000).await? {
-            return Ok(false);
+            return Ok(IonGrant::Refused);
         }
-        let subject: Vec<u8> = sqlx::query_scalar(
+        let Some(subject): Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT s.subject FROM identity_subjects s JOIN identities i USING (pub_dress)
              WHERE s.pub_dress = ? AND i.identity_kind = 'human'",
-        ).bind(owner.as_str()).fetch_one(&mut *tx).await?;
+        ).bind(owner.as_str()).fetch_optional(&mut *tx).await? else { return Ok(IonGrant::Refused); };
         let hex: String = subject.iter().map(|byte| format!("{byte:02x}")).collect();
         if digester.digest("market-pairwise-subject-v1", &hex).as_slice() != buyer {
-            return Ok(false);
+            return Ok(IonGrant::Refused);
         }
-        sqlx::query("INSERT INTO xping_ion (subject, market_order) VALUES (?, ?) ON CONFLICT DO NOTHING")
-            .bind(&subject).bind(order).execute(&mut *tx).await?;
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM xping_ion WHERE subject = ? AND market_order = ?)",
-        ).bind(subject).bind(order).fetch_one(&mut *tx).await?;
+        let timestamp = i64::try_from(now_ms).map_err(|_| RepositoryError::CorruptPubInfo)?;
+        let inserted = sqlx::query(
+            "INSERT INTO xping_ion (subject, market_order, granted_at_ms)
+             VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        ).bind(&subject).bind(order).bind(timestamp).execute(&mut *tx).await?;
+        let result = if inserted.rows_affected() == 1 {
+            IonGrant::Granted
+        } else {
+            let existing: Option<(Vec<u8>, Option<i64>)> = sqlx::query_as(
+                "SELECT subject, revoked_at_ms FROM xping_ion WHERE market_order = ?",
+            ).bind(order).fetch_optional(&mut *tx).await?;
+            match existing {
+                None => IonGrant::SecondPayment,
+                Some((other, _)) if other != subject => IonGrant::OrderBoundElsewhere,
+                Some((_, Some(_))) => IonGrant::Revoked,
+                Some((_, None)) => IonGrant::AlreadyOwned,
+            }
+        };
         tx.commit().await?;
-        Ok(valid)
+        Ok(result)
     }
 
     pub async fn equip_xping_ion(
@@ -62,7 +90,7 @@ impl IdentityRepository {
         }
         let updated = sqlx::query(
             "UPDATE xping_ion SET equipped = ?
-             WHERE subject = (SELECT subject FROM identity_subjects WHERE pub_dress = ?)",
+             WHERE revoked_at_ms IS NULL AND subject = (SELECT subject FROM identity_subjects WHERE pub_dress = ?)",
         ).bind(equipped).bind(owner.as_str()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(updated.rows_affected() == 1)
@@ -75,7 +103,7 @@ impl IdentityRepository {
         let mut tx = self.pool.begin().await?;
         let ion = xping_ion_in(&mut tx, owner).await?;
         let engine = if ion == Some(true) {
-            nilxone_contracts::XpingEngine::new(now_ms)
+            ion_engine(now_ms)
         } else {
             read_xping_engine_in(&mut tx, owner, now_ms).await?
         };
@@ -114,7 +142,7 @@ impl IdentityRepository {
             return Ok(Err(XpingSeedsRepairRefusal::SessionChanged));
         }
         if xping_ion_in(&mut tx, owner).await? == Some(true) {
-            return Ok(Err(XpingSeedsRepairRefusal::Engine(nilxone_contracts::XpingEngineError::Full)));
+            return Ok(Err(XpingSeedsRepairRefusal::IonEquipped));
         }
         credit_starter_seeds_in(&mut tx, owner, now_ms).await?;
 
@@ -171,7 +199,7 @@ impl IdentityRepository {
     ) -> Result<Result<nilxone_contracts::XpingEngine, E>, RepositoryError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if xping_ion_in(&mut transaction, owner).await? == Some(true) {
-            return Ok(Ok(nilxone_contracts::XpingEngine::new(now_ms)));
+            return Ok(Ok(ion_engine(now_ms)));
         }
         let current = read_xping_engine_in(&mut transaction, owner, now_ms).await?;
         let next = match change(current) {
@@ -212,7 +240,7 @@ async fn xping_ion_in(
     owner: &PubDress,
 ) -> Result<Option<bool>, RepositoryError> {
     Ok(sqlx::query_scalar(
-        "SELECT equipped FROM xping_ion JOIN identity_subjects USING (subject) WHERE pub_dress = ?",
+        "SELECT equipped FROM xping_ion JOIN identity_subjects USING (subject) WHERE pub_dress = ? AND revoked_at_ms IS NULL",
     ).bind(owner.as_str()).fetch_optional(&mut **tx).await?)
 }
 
@@ -247,7 +275,7 @@ async fn read_xping_engine_in(
 
 #[cfg(test)]
 mod product_session_tests {
-    use super::XpingSeedsRepairRefusal;
+    use super::{IonGrant, XpingSeedsRepairRefusal};
     use crate::{ProviderIdentity, PubDress};
 
     #[tokio::test]
@@ -263,18 +291,24 @@ mod product_session_tests {
         let original = repo.change_xping_engine(&sky, now, |engine| engine.force(10_000, now))
             .await.unwrap().unwrap();
         assert!(!repo.equip_xping_ion(&sky, session, now, true).await.unwrap());
-        assert!(!repo.grant_xping_ion(&sky, session, now, "o1", &[0; 32], &key).await.unwrap());
-        assert!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap());
+        assert_eq!(repo.grant_xping_ion(&sky, session, now, "o1", &[0; 32], &key).await.unwrap(), IonGrant::Refused);
+        assert_eq!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap(), IonGrant::Granted);
         let full = nilxone_contracts::XpingEngine::new(now);
         assert_eq!(repo.xping_loadout(&sky, now).await.unwrap(), (full, Some(true)));
         assert_eq!(repo.change_xping_engine(&sky, now, |engine| engine.force(60_000, now))
             .await.unwrap().unwrap(), full);
         assert!(matches!(repo.repair_xping_with_seeds(&sky, session, original, now).await.unwrap(),
-            Err(XpingSeedsRepairRefusal::Engine(nilxone_contracts::XpingEngineError::Full))));
+            Err(XpingSeedsRepairRefusal::IonEquipped)));
         assert!(repo.equip_xping_ion(&sky, session, now, false).await.unwrap());
-        assert!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap());
-        assert!(!repo.grant_xping_ion(&sky, session, now, "o2", &buyer, &key).await.unwrap());
+        assert_eq!(repo.grant_xping_ion(&sky, session, now, "o1", &buyer, &key).await.unwrap(), IonGrant::AlreadyOwned);
+        assert_eq!(repo.grant_xping_ion(&sky, session, now, "o2", &buyer, &key).await.unwrap(), IonGrant::SecondPayment);
         assert_eq!(repo.xping_loadout(&sky, now).await.unwrap(), (original, Some(false)));
+        let renamed: PubDress = "0x1sky2".parse().unwrap();
+        repo.rename_pub_dress(&sky, &renamed).await.unwrap();
+        assert_eq!(repo.xping_loadout(&renamed, now).await.unwrap().1, Some(false));
+        sqlx::query("UPDATE xping_ion SET revoked_at_ms = granted_at_ms WHERE market_order = 'o1'")
+            .execute(&repo.pool).await.unwrap();
+        assert_eq!(repo.xping_loadout(&renamed, now).await.unwrap().1, None);
     }
 
     #[tokio::test]
