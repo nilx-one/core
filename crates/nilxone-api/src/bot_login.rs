@@ -310,8 +310,7 @@ pub enum ChatSeedsEntryKind {
 pub const CHAT_AVATAR_PATH: &str = "/api/v1/telegram/avatar";
 
 /// The published human studies a Bond may be drawn from.
-pub const BOND_AVATAR_MODELS: &[&str] =
-    &["sky-study", "dasha-study", "kai-study", "dasha-v2-study"];
+pub const BOND_AVATAR_MODELS: &[&str] = &["eva-study", "adam-study", "kai-study"];
 /// The chassis an Avaia may be drawn from. A Bond never wears one, and an
 /// Avaia never wears a human study.
 pub const AVAIA_AVATAR_MODELS: &[&str] = &["avaia", "avaia-cleaner"];

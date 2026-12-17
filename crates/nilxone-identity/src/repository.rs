@@ -514,15 +514,23 @@ impl IdentityRepository {
         )
         .fetch_one(&mut *transaction)
         .await?;
-        if !schema.contains("'dasha-v2-study'") {
+        // 0048 replaces the human catalogue outright; a database that already
+        // carries it never runs the earlier rebuilds again.
+        let current = schema.contains("'eva-study'");
+        if !current && !schema.contains("'dasha-v2-study'") {
             sqlx::raw_sql(include_str!("../migrations/0008_dasha_v2_avatar.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }
         // 0008 rebuilds the column with the human catalogue only, so the
         // Avaia chassis is admitted after it, in the same transaction.
-        if !schema.contains("'avaia-cleaner'") {
+        if !current && !schema.contains("'avaia-cleaner'") {
             sqlx::raw_sql(include_str!("../migrations/0047_avaia_avatar_model.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        if !current {
+            sqlx::raw_sql(include_str!("../migrations/0048_eva_adam_avatar_models.sql"))
                 .execute(&mut *transaction)
                 .await?;
         }
@@ -2457,6 +2465,7 @@ mod tests {
         }
         sqlx::raw_sql(
             "INSERT INTO identities (pub_dress, avatar_model) VALUES ('0x1Sky', 'dasha-study');
+             INSERT INTO identities (pub_dress, avatar_model) VALUES ('0x1Ada', 'sky-study');
              INSERT INTO identities (pub_dress, identity_kind, owner_pub_dress)
                  VALUES ('1Skai', 'avaia', '0x1Sky');
              INSERT INTO identity_providers (provider, provider_subject, pub_dress)
@@ -2471,14 +2480,25 @@ mod tests {
         let repository = IdentityRepository::connect(&database_url)
             .await
             .expect("upgrade");
+        // Every earlier study is carried to the one that replaced it.
         assert_eq!(
             repository.avatar_model(address).await.expect("old choice"),
-            Some("dasha-study".to_owned())
+            Some("eva-study".to_owned())
+        );
+        assert_eq!(
+            repository.avatar_model("0x1Ada").await.expect("old choice"),
+            Some("adam-study".to_owned())
+        );
+        assert!(
+            repository
+                .set_avatar_model(address, "dasha-v2-study")
+                .await
+                .is_err()
         );
         repository
-            .set_avatar_model(address, "dasha-v2-study")
+            .set_avatar_model(address, "kai-study")
             .await
-            .expect("fourth choice accepted");
+            .expect("current choice accepted");
         assert!(
             repository
                 .set_avatar_model(address, "not-published")
@@ -2492,7 +2512,7 @@ mod tests {
             .expect("idempotent reopen");
         assert_eq!(
             reopened.avatar_model(address).await.expect("new choice"),
-            Some("dasha-v2-study".to_owned())
+            Some("kai-study".to_owned())
         );
         let owner: String =
             sqlx::query_scalar("SELECT owner_pub_dress FROM identities WHERE pub_dress = 'x1Skai'")
@@ -2518,7 +2538,7 @@ mod tests {
         );
         assert!(
             reopened
-                .set_avaia_avatar_model(address, "dasha-v2-study")
+                .set_avaia_avatar_model(address, "eva-study")
                 .await
                 .is_err()
         );
@@ -2531,7 +2551,7 @@ mod tests {
         );
         assert_eq!(
             reopened.avatar_model(address).await.expect("human choice kept"),
-            Some("dasha-v2-study".to_owned())
+            Some("kai-study".to_owned())
         );
         let provider: String = sqlx::query_scalar(
             "SELECT pub_dress FROM identity_providers WHERE provider_subject = '12345'",
