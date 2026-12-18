@@ -229,6 +229,12 @@ pub(super) const HOSTED_WALK_GUARD: &str = "CREATE TRIGGER IF NOT EXISTS hosted_
        AND l.expires_at > unixepoch()
  ) BEGIN SELECT RAISE(ABORT, 'hosted_walk_active'); END";
 
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Planned(&'a AvaiaWalk),
+    Destination(&'a str),
+}
+
 impl PublicInfoRepository {
     /// The operator-approved routes a hosted walk may start on, by slug.
     ///
@@ -257,9 +263,16 @@ impl PublicInfoRepository {
         walk: &AvaiaWalk,
         now: u64,
     ) -> Result<AvaiaCheckpoint, AvaiaCheckpointError> {
-        self.begin_walk(owner, run_id, previous_run, walk, now, false)
-            .await
-            .map(|(state, _)| state)
+        self.begin_walk(
+            owner,
+            run_id,
+            previous_run,
+            Source::Planned(walk),
+            now,
+            false,
+        )
+        .await
+        .map(|(state, _)| state)
     }
 
     /// Only the transaction creating this run may launch its executor.
@@ -274,8 +287,39 @@ impl PublicInfoRepository {
         walk: &AvaiaWalk,
         now: u64,
     ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
-        self.begin_walk(owner, run_id, previous_run, walk, now, true)
-            .await
+        self.begin_walk(
+            owner,
+            run_id,
+            previous_run,
+            Source::Planned(walk),
+            now,
+            true,
+        )
+        .await
+    }
+
+    /// Resolve an approved destination against the position and catalogue
+    /// in the same transaction that claims the executor.
+    ///
+    /// # Errors
+    /// Rejects unreachable destinations, stale replacements and inactive owners.
+    pub async fn claim_walk_destination(
+        &self,
+        owner: &AuthenticatedProfile,
+        run_id: &str,
+        previous_run: Option<&str>,
+        slug: &str,
+        now: u64,
+    ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
+        self.begin_walk(
+            owner,
+            run_id,
+            previous_run,
+            Source::Destination(slug),
+            now,
+            true,
+        )
+        .await
     }
 
     async fn begin_walk(
@@ -283,19 +327,37 @@ impl PublicInfoRepository {
         owner: &AuthenticatedProfile,
         run_id: &str,
         previous_run: Option<&str>,
-        walk: &AvaiaWalk,
+        source: Source<'_>,
         now: u64,
         exclusive: bool,
     ) -> Result<(AvaiaCheckpoint, bool), AvaiaCheckpointError> {
-        if !is_action_id(run_id) || walk.active_ms() != 0 || walk.progress().arrived {
+        if !is_action_id(run_id) {
             return Err(AvaiaCheckpointError::Invalid);
         }
         let now = i64::try_from(now).map_err(|_| AvaiaCheckpointError::Invalid)?;
-        let geometry =
-            serde_json::to_string(walk.points()).map_err(|_| AvaiaCheckpointError::Invalid)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor = authority(&mut tx, owner, now).await?;
         let current = load(&mut tx, &actor.bond_id).await?;
+        let planned;
+        let walk = match source {
+            Source::Planned(walk) => walk,
+            Source::Destination(slug) => {
+                let origin = current
+                    .as_ref()
+                    .filter(|stored| stored.run_id == run_id)
+                    .map_or(actor.position, |stored| stored.walk.points()[0]);
+                let routes = crate::walk_routes::active_in(&mut tx).await?;
+                planned = nilxone_contracts::reachable_walks(&routes, origin)
+                    .remove(slug)
+                    .ok_or(AvaiaCheckpointError::Stale)?;
+                &planned
+            }
+        };
+        if walk.active_ms() != 0 || walk.progress().arrived {
+            return Err(AvaiaCheckpointError::Invalid);
+        }
+        let geometry =
+            serde_json::to_string(walk.points()).map_err(|_| AvaiaCheckpointError::Invalid)?;
         if let Some(stored) = &current
             && stored.run_id == run_id
         {

@@ -152,9 +152,16 @@ Then **Identity operator** in aiaiaiai-org/infra executes that request once
 against the production store, as for other operator actions.
 
 An active route is immutable: retire it before approving other points under
-the same slug. At most twelve are active. Only routes starting at the exact
-published position appear. An empty catalogue disables starts, never stops.
-This pilot does not compute a route from an arbitrary location. Verify access,
+the same slug. At most twelve are active. Each slug names the endpoint of its
+approved directed walk. A walk starting at the current position retains
+its original itinerary. Other destinations use the shortest directed path
+by millimetres through exact shared E7 vertices. Crossings without a shared
+vertex never connect. A position inside a single segment can continue along
+it only when Core can reproduce the exact E7 position by interpolation.
+Ambiguous interiors and off-network starts offer no connector. Original
+point and distance limits still apply. The claim transaction recomputes
+reachability from the published position and active catalogue. An empty
+catalogue disables starts, never stops. Verify access,
 map coverage and endpoints before approval. Do not use player location
 records as a catalogue.
 

@@ -88,11 +88,18 @@ pub async fn active(pool: &SqlitePool) -> Result<BTreeMap<String, AvaiaWalk>, sq
     if !present(pool).await? {
         return Ok(BTreeMap::new());
     }
+    let mut connection = pool.acquire().await?;
+    active_in(&mut connection).await
+}
+
+pub(crate) async fn active_in(
+    connection: &mut sqlx::SqliteConnection,
+) -> Result<BTreeMap<String, AvaiaWalk>, sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT slug, points_json FROM hosted_walk_routes \
          WHERE retired_at IS NULL ORDER BY slug COLLATE BINARY",
     )
-    .fetch_all(pool)
+    .fetch_all(connection)
     .await?;
     Ok(rows
         .into_iter()

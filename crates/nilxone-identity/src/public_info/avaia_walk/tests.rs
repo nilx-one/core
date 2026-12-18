@@ -344,3 +344,42 @@ async fn the_guard_is_schema_not_a_side_effect_of_the_first_walk() {
     .unwrap();
     assert!(installed);
 }
+
+#[tokio::test]
+async fn destination_rechecks_the_network_and_replays_from_the_initial_origin() {
+    let (_dir, _url, legacy, repository, chat, _owner) = setup().await;
+    let b = GeoCoordinate::new(305_010_000, 504_000_000).unwrap();
+    let c = GeoCoordinate::new(305_010_000, 504_010_000).unwrap();
+    legacy
+        .operator_approve_walk_route("junction", vec![origin(), b], NOW)
+        .await
+        .unwrap();
+    legacy
+        .operator_approve_walk_route("gate", vec![b, c], NOW)
+        .await
+        .unwrap();
+    let (_, created) = repository
+        .claim_walk_destination(&chat, RUN, None, "gate", NOW)
+        .await
+        .unwrap();
+    assert!(created);
+    let moving = repository
+        .advance_hosted_avaia_walk(&chat, RUN, 1000, NOW + 1)
+        .await
+        .unwrap();
+    let replay = repository
+        .claim_walk_destination(&chat, RUN, None, "gate", NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(replay, (moving, false));
+    legacy
+        .operator_retire_walk_route("junction", NOW + 2)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repository
+            .claim_walk_destination(&chat, NEXT, Some(RUN), "gate", NOW + 2)
+            .await,
+        Err(AvaiaCheckpointError::Stale)
+    ));
+}

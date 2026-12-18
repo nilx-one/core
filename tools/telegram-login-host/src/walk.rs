@@ -77,13 +77,13 @@ pub(super) async fn control(
             run_id,
             previous,
         } => {
-            let Some(walk) = routes.get(&route) else {
+            if !routes.contains_key(&route) {
                 return no_store_error(StatusCode::CONFLICT, "no_route", "Route unavailable.");
-            };
+            }
             if previous.as_deref() == Some(&run_id) {
                 return no_store_error(StatusCode::CONFLICT, "stale_run", "Reload the route.");
             }
-            repo.claim_hosted_avaia_walk(&owner, &run_id, previous.as_deref(), walk, now)
+            repo.claim_walk_destination(&owner, &run_id, previous.as_deref(), &route, now)
                 .await
                 .map(|(state, created)| {
                     launch = created;
@@ -111,10 +111,10 @@ pub(super) async fn control(
                     Err(_) => return unavailable(),
                 },
             };
-            let routes: Vec<_> = routes
-                .iter()
-                .filter(|(_, walk)| Some(walk.progress().coordinate) == position)
-                .map(|(name, _)| name)
+            let routes: Vec<_> = position
+                .map(|p| nilxone_contracts::reachable_walks(&routes, p))
+                .unwrap_or_default()
+                .into_keys()
                 .collect();
             let body = serde_json::json!({
                 "routes": routes,

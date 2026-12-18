@@ -6,6 +6,9 @@
 //! never time since a previous login. This is a simulated position, not a
 //! physical location observation, visit, authorization or durable write.
 
+mod network;
+pub use network::reachable_walks;
+
 use crate::GeoCoordinate;
 use crate::walk_graph::{WalkRoute, distance_m};
 
