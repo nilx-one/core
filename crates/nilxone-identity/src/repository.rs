@@ -400,6 +400,13 @@ impl IdentityRepository {
             .execute(&mut *address_transaction)
             .await?;
         address_transaction.commit().await?;
+        if !self.has_identity_column("embodiment_height_mm").await? {
+            let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::raw_sql(include_str!("../migrations/0050_embodiment_height.sql"))
+                .execute(&mut *transaction)
+                .await?;
+            transaction.commit().await?;
+        }
         Ok(())
     }
 
@@ -1154,6 +1161,44 @@ impl IdentityRepository {
         .execute(&self.pool)
         .await?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    /// How much larger than its published asset a human Bond's body stands,
+    /// or `None` while it has chosen no model. The height behind it never
+    /// leaves Core; clients apply the scale uniformly and show no number.
+    pub async fn avatar_scale(&self, pub_dress: &str) -> Result<Option<f64>, RepositoryError> {
+        self.embodiment_scale(
+            "SELECT pub_dress FROM identities WHERE pub_dress = ? AND identity_kind = 'human'",
+            pub_dress,
+        )
+        .await
+    }
+
+    /// The same for the Avaia `owner` owns; `None` when there is no Avaia.
+    pub async fn avaia_avatar_scale(&self, owner: &str) -> Result<Option<f64>, RepositoryError> {
+        self.embodiment_scale(
+            "SELECT pub_dress FROM identities \
+             WHERE identity_kind = 'avaia' AND owner_pub_dress = ?",
+            owner,
+        )
+        .await
+    }
+
+    async fn embodiment_scale(
+        &self,
+        which: &str,
+        key: &str,
+    ) -> Result<Option<f64>, RepositoryError> {
+        let query = format!(
+            "SELECT CAST(i.embodiment_height_mm AS REAL) / r.reference_mm \
+             FROM identities i \
+             JOIN embodiment_height_ranges r ON r.pub_dress = i.pub_dress \
+             WHERE i.pub_dress = ({which}) AND i.embodiment_height_mm IS NOT NULL"
+        );
+        Ok(sqlx::query_scalar::<_, f64>(&query)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     pub async fn password_required(&self, pub_dress: &str) -> Result<bool, RepositoryError> {
@@ -2333,6 +2378,117 @@ mod tests {
     };
     use crate::{AvaiaPubDress, PubDress, PubDressLabel};
 
+    async fn height(repository: &IdentityRepository, pub_dress: &str) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT embodiment_height_mm FROM identities WHERE pub_dress = ?",
+        )
+        .bind(pub_dress)
+        .fetch_one(&repository.pool)
+        .await
+        .expect("identity")
+    }
+
+    async fn human(repository: &IdentityRepository, pub_dress: &str) {
+        sqlx::query("INSERT INTO identities (pub_dress, identity_kind) VALUES (?, 'human')")
+            .bind(pub_dress)
+            .execute(&repository.pool)
+            .await
+            .expect("human");
+    }
+
+    #[tokio::test]
+    async fn a_human_body_gets_its_height_from_its_first_model_and_never_rerolls() {
+        let repository = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .expect("repository");
+        human(&repository, "0x1Tall").await;
+        // No model, no range: no height and no scale yet.
+        assert_eq!(height(&repository, "0x1Tall").await, None);
+        assert_eq!(repository.avatar_scale("0x1Tall").await.expect("scale"), None);
+
+        assert!(repository.set_avatar_model("0x1Tall", "adam-study").await.expect("choice"));
+        let first = height(&repository, "0x1Tall").await.expect("drawn on first model");
+        assert!((1700..=1850).contains(&first));
+        let scale = repository.avatar_scale("0x1Tall").await.expect("scale").expect("model");
+        assert!((scale - first as f64 / 1830.0).abs() < 1e-12);
+
+        // Choosing the same model again, or reconnecting, keeps it.
+        repository.set_avatar_model("0x1Tall", "adam-study").await.expect("again");
+        assert_eq!(height(&repository, "0x1Tall").await, Some(first));
+
+        // Kai's range covers every Adam height: kept.
+        repository.set_avatar_model("0x1Tall", "kai-study").await.expect("kai");
+        assert_eq!(height(&repository, "0x1Tall").await, Some(first));
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_narrower_model_moves_the_height_to_the_nearest_end() {
+        let repository = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .expect("repository");
+        human(&repository, "0x1Edge").await;
+        repository.set_avatar_model("0x1Edge", "kai-study").await.expect("kai");
+        for (stored, model, expected) in [
+            (1840, "eva-study", 1750),
+            (1560, "adam-study", 1700),
+            (1720, "eva-study", 1720),
+        ] {
+            sqlx::query("UPDATE identities SET embodiment_height_mm = ? WHERE pub_dress = '0x1Edge'")
+                .bind(stored)
+                .execute(&repository.pool)
+                .await
+                .expect("stored height");
+            repository.set_avatar_model("0x1Edge", model).await.expect("switch");
+            assert_eq!(height(&repository, "0x1Edge").await, Some(expected), "{stored} -> {model}");
+        }
+        // Back and forth never draws again.
+        repository.set_avatar_model("0x1Edge", "kai-study").await.expect("kai");
+        assert_eq!(height(&repository, "0x1Edge").await, Some(1720));
+    }
+
+    #[tokio::test]
+    async fn an_avaia_stands_at_its_own_height_whatever_chassis_it_wears() {
+        let repository = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .expect("repository");
+        human(&repository, "0x1Owner").await;
+        sqlx::raw_sql(
+            "INSERT INTO avaia_creation_intents (owner_pub_dress) VALUES ('0x1Owner');
+             INSERT INTO identities (pub_dress, identity_kind, owner_pub_dress)
+                 VALUES ('x1Ownai', 'avaia', '0x1Owner');",
+        )
+        .execute(&repository.pool)
+        .await
+        .expect("avaia");
+        let drawn = height(&repository, "x1Ownai").await.expect("drawn at creation");
+        assert!((1200..=1400).contains(&drawn));
+        let bare = repository.avaia_avatar_scale("0x1Owner").await.expect("scale").expect("avaia");
+        assert!((bare - drawn as f64 / 1659.0).abs() < 1e-12);
+        repository
+            .set_avaia_avatar_model("0x1Owner", "avaia-cleaner")
+            .await
+            .expect("chassis");
+        assert_eq!(height(&repository, "x1Ownai").await, Some(drawn));
+        assert_eq!(repository.avaia_avatar_scale("0NoAvaia").await.expect("scale"), None);
+    }
+
+    #[tokio::test]
+    async fn heights_are_drawn_not_fixed() {
+        let repository = IdentityRepository::connect("sqlite::memory:")
+            .await
+            .expect("repository");
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 0..40 {
+            let address = format!("0x1Many{n}");
+            human(&repository, &address).await;
+            repository.set_avatar_model(&address, "kai-study").await.expect("kai");
+            let drawn = height(&repository, &address).await.expect("drawn");
+            assert!((1550..=1850).contains(&drawn));
+            seen.insert(drawn);
+        }
+        assert!(seen.len() > 10, "40 draws gave {} heights", seen.len());
+    }
+
     #[tokio::test]
     async fn reserved_prefix_upgrade_preserves_explicit_roles_and_renames() {
         let database = tempfile::NamedTempFile::new().expect("database");
@@ -2489,6 +2645,11 @@ mod tests {
             repository.avatar_model("0x1Ada").await.expect("old choice"),
             Some("adam-study".to_owned())
         );
+        // Every embodiment that has a model got one height on the way up.
+        let eva_height = height(&repository, address).await.expect("drawn");
+        assert!((1550..=1750).contains(&eva_height));
+        assert!((1700..=1850).contains(&height(&repository, "0x1Ada").await.expect("drawn")));
+        assert!((1200..=1400).contains(&height(&repository, "x1Skai").await.expect("drawn")));
         assert!(
             repository
                 .set_avatar_model(address, "dasha-v2-study")
@@ -2514,6 +2675,8 @@ mod tests {
             reopened.avatar_model(address).await.expect("new choice"),
             Some("kai-study".to_owned())
         );
+        // Kai's range holds Eva's height, so switching kept it.
+        assert_eq!(height(&reopened, address).await, Some(eva_height));
         let owner: String =
             sqlx::query_scalar("SELECT owner_pub_dress FROM identities WHERE pub_dress = 'x1Skai'")
                 .fetch_one(&reopened.pool)
