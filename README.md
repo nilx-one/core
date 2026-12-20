@@ -44,6 +44,8 @@ What an Avaia does next while it is at the wheel — strolling about after a poi
 
 The [xPing flyover](docs/xping-flyover.md), started by Agreed in the Exclusive or Special subscription cutscene, is presentation only: xPing flies a drawn route from the Bond to a business station, and nothing is recorded.
 
+Each embodiment stands at its own [height](docs/embodiment-height.md): Core draws it once within its model's range, keeps it across model changes, and gives clients only a scale.
+
 Forcing a flight spends the [xPing engine](docs/xping-engine.md)'s energy, which can break it. Which point it flies to is the [courier destination](docs/courier-destination.md) selector: the nearest of the BusinessPoints the host offers, by stable point id; it owns no tier, flight time or arrival.
 
 The [activity-zone catalog](docs/activity-zones.md) groups fine-grained H3
