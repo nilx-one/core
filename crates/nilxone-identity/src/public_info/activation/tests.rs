@@ -2616,17 +2616,7 @@ async fn a_native_device_asks_and_a_hosted_sign_in_does_not_join_it() {
 }
 
 async fn admit_browser(repository: &PublicInfoRepository) {
-    assert!(
-        !sign_in(
-            repository,
-            "bond",
-            "telegram-web",
-            "Mac · Safari",
-            NOW,
-            DAY
-        )
-        .await
-    );
+    assert!(!sign_in(repository, "bond", "telegram-web", "Mac · Safari", NOW, DAY).await);
     let applicant = token("telegram-web");
     assert!(!can_write(repository, &applicant, NOW).await);
     let id = ask(repository, &applicant, NOW).await;
