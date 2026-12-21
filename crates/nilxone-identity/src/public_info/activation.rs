@@ -718,7 +718,31 @@ async fn approve(
         // already, so agreeing is the switch. The asking client fetches the
         // parked data once it is active.
         ActivationStatus::Pending if !request.approver_keeps_state => {
-            switch_active_client(connection, signer, &session, &request, None, now).await?;
+            if keeps_state(connection, &request.requester).await? {
+                switch_active_client(connection, signer, &session, &request, None, now).await?;
+            } else {
+                // Hosted admission is not a device switch. step_request checked
+                // both live sessions, the approver, the epoch and the deadline.
+                let admitted = sqlx::query(
+                    "UPDATE product_sessions SET active = 1
+                     WHERE token_hash = ? AND issuer = ? AND subject = ?
+                       AND device = 'hosted' AND active = 0 AND expires_at > ?
+                       AND EXISTS (SELECT 1 FROM public_profiles p
+                                   WHERE p.issuer = product_sessions.issuer
+                                     AND p.subject = product_sessions.subject
+                                     AND p.active_device = 'hosted' AND p.session_epoch = ?)",
+                )
+                .bind(&request.requester)
+                .bind(&session.issuer)
+                .bind(&session.subject)
+                .bind(now)
+                .bind(request.epoch)
+                .execute(&mut *connection)
+                .await?;
+                if admitted.rows_affected() != 1 {
+                    return Err(ActivationRefusal::RequestNotFound.into());
+                }
+            }
             close(connection, &request.id, ActivationStatus::Completed, now).await?;
             request.status = ActivationStatus::Completed;
             let session = live_session(connection, token_hash, now).await?;
@@ -969,8 +993,7 @@ async fn switch_active_client(
     .bind(now)
     .execute(&mut *connection)
     .await?;
-    // The key moves with the activity: the requester's device holds it now,
-    // and a hosted device brings every live hosted session with it.
+    // A switch authorizes only its requester, never unrelated pending sessions.
     let device =
         sqlx::query_scalar::<_, String>("SELECT device FROM product_sessions WHERE token_hash = ?")
             .bind(&request.requester)
@@ -1014,17 +1037,6 @@ async fn switch_active_client(
             &digest,
             now,
         )
-        .await?;
-    }
-    if device == nilxone_api::activation::HOSTED_DEVICE && before != device {
-        sqlx::query(
-            "UPDATE product_sessions SET active = 1 \
-             WHERE issuer = ? AND subject = ? AND device = 'hosted' AND expires_at > ?",
-        )
-        .bind(&session.issuer)
-        .bind(&session.subject)
-        .bind(now)
-        .execute(&mut *connection)
         .await?;
     }
     if advanced.rows_affected() == 1 && activated.rows_affected() == 1 {
