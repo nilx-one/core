@@ -162,6 +162,16 @@ async fn checkpoint_is_durable_and_retries_do_not_move_twice() {
 async fn hosted_sessions_share_the_projection_not_the_observer_clock() {
     let (_dir, _url, _legacy, repository, chat, _owner) = setup().await;
     let web = session(&repository, WEB).await;
+    let request = repository
+        .activation_state(WEB, NOW)
+        .await
+        .unwrap()
+        .request
+        .unwrap();
+    repository
+        .approve_activation(CHAT, &request.id, NOW)
+        .await
+        .unwrap();
     let started = repository
         .start_hosted_avaia_walk(&chat, RUN, None, &route(origin()), NOW)
         .await
