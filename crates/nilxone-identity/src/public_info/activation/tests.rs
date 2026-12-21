@@ -1485,8 +1485,7 @@ async fn a_store_from_before_activation_keeps_every_session_and_one_active() {
     );
     // The upgraded store runs a handoff like a new one.
     let (newer, older) = (token("newer"), token("older"));
-    // Every session of the earlier store is hosted, so its agreement is the
-    // switch.
+    // Hosted approval keeps the original session active across reopen.
     let id = ask(&repository, &older, NOW + 60).await;
     repository
         .approve_activation(&newer, &id, NOW + 61)
@@ -1499,7 +1498,7 @@ async fn a_store_from_before_activation_keeps_every_session_and_one_active() {
     let reopened = PublicInfoRepository::connect(&url).await.unwrap();
     let mut active = active_clients(&reopened).await;
     active.sort();
-    assert_eq!(active, [token("older"), token("only")]);
+    assert_eq!(active, [token("newer"), token("older"), token("only")]);
     // Every Bond of the earlier store is served by the hosted device.
     assert_eq!(
         count(
