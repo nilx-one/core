@@ -2489,13 +2489,12 @@ async fn only_a_well_formed_device_opens_a_session() {
 }
 
 #[tokio::test]
-async fn hosted_clients_are_active_together_and_ask_nobody() {
+async fn hosted_clients_need_one_approval_and_keep_the_epoch() {
     let repository = repository().await;
     assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
     let after_first = epoch(&repository).await;
-    // The Mini App and a browser are the same hosted device: they join.
     assert!(
-        sign_in(
+        !sign_in(
             &repository,
             "bond",
             "telegram-app",
@@ -2505,17 +2504,21 @@ async fn hosted_clients_are_active_together_and_ask_nobody() {
         )
         .await
     );
+    let applicant = token("telegram-app");
+    assert!(!can_write(&repository, &applicant, NOW).await);
+    let id = ask(&repository, &applicant, NOW).await;
     assert!(
-        sign_in(
-            &repository,
-            "bond",
-            "telegram-web",
-            "Mac · Safari",
-            NOW,
-            DAY
-        )
-        .await
+        repository
+            .approve_activation(&applicant, &id, NOW)
+            .await
+            .is_err()
     );
+    repository
+        .approve_activation(&token("telegram"), &id, NOW)
+        .await
+        .unwrap();
+    assert!(can_write(&repository, &applicant, NOW).await);
+    admit_browser(&repository).await;
     assert_eq!(
         count(
             &repository,
@@ -2524,7 +2527,7 @@ async fn hosted_clients_are_active_together_and_ask_nobody() {
         .await,
         3
     );
-    // Joining moved no device and asked nobody.
+    // Admission does not move signing authority.
     assert_eq!(epoch(&repository).await, after_first);
     assert_eq!(
         count(
@@ -2532,7 +2535,7 @@ async fn hosted_clients_are_active_together_and_ask_nobody() {
             "SELECT COUNT(*) FROM product_activation_requests"
         )
         .await,
-        0
+        2
     );
     for name in ["telegram", "telegram-app", "telegram-web"] {
         assert_eq!(
@@ -2573,17 +2576,7 @@ async fn hosted_clients_are_active_together_and_ask_nobody() {
 async fn a_native_device_asks_and_a_hosted_sign_in_does_not_join_it() {
     let repository = repository().await;
     assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
-    assert!(
-        sign_in(
-            &repository,
-            "bond",
-            "telegram-web",
-            "Mac · Safari",
-            NOW,
-            DAY
-        )
-        .await
-    );
+    admit_browser(&repository).await;
     // A native device does not hold the key: it is inactive and may ask.
     assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
     let id = ask(&repository, &token("phone"), NOW).await;
@@ -2622,12 +2615,10 @@ async fn a_native_device_asks_and_a_hosted_sign_in_does_not_join_it() {
     assert_eq!(active_clients(&repository).await, [token("phone")]);
 }
 
-async fn bond_with_two_hosted_clients_and_a_phone() -> PublicInfoRepository {
-    let repository = repository().await;
-    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+async fn admit_browser(repository: &PublicInfoRepository) {
     assert!(
-        sign_in(
-            &repository,
+        !sign_in(
+            repository,
             "bond",
             "telegram-web",
             "Mac · Safari",
@@ -2636,6 +2627,26 @@ async fn bond_with_two_hosted_clients_and_a_phone() -> PublicInfoRepository {
         )
         .await
     );
+    let applicant = token("telegram-web");
+    assert!(!can_write(repository, &applicant, NOW).await);
+    let id = ask(repository, &applicant, NOW).await;
+    assert!(
+        repository
+            .approve_activation(&applicant, &id, NOW)
+            .await
+            .is_err()
+    );
+    repository
+        .approve_activation(&token("telegram"), &id, NOW)
+        .await
+        .unwrap();
+    assert!(can_write(repository, &applicant, NOW).await);
+}
+
+async fn bond_with_two_hosted_clients_and_a_phone() -> PublicInfoRepository {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    admit_browser(&repository).await;
     assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
     repository
 }
@@ -2720,17 +2731,7 @@ async fn a_hosted_session_leaving_hands_the_request_to_the_one_that_stays() {
 async fn an_approver_that_ran_out_is_replaced_by_a_live_hosted_session() {
     let repository = repository().await;
     assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, 100).await);
-    assert!(
-        sign_in(
-            &repository,
-            "bond",
-            "telegram-web",
-            "Mac · Safari",
-            NOW,
-            DAY
-        )
-        .await
-    );
+    admit_browser(&repository).await;
     assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
     let id = ask(&repository, &token("phone"), NOW).await;
     // The chat session ran out; the web session still answers.
