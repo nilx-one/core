@@ -11,7 +11,7 @@ The back-end is the single source of what happened to a Bond. While the person p
 
 | `kind` | When | Carries |
 | --- | --- | --- |
-| `activation_requested` | A device signs in or asks to take over while the chat is the active client. | `label` (the device), `place` (coarse, when known), `request_id` to answer with |
+| `activation_requested` | A hosted client signs in while the chat is active, or a device asks to take over while the chat is the one to agree. | `label` (the device), `place` (coarse, when known), `request_id` to answer with |
 | `sign_in_attempt_missed` | Nobody answered that request within fifteen minutes (`docs/client-activation.md`, missed sign-in attempt). | `label`, `place`, `request_id` |
 | `find` | The Bond picked up a find of a notable rarity. | `rarity`, `label` (the item, if named) |
 | `orb` | The Bond picked up an experience orb of a notable rarity. | `rarity` |

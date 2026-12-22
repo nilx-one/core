@@ -4,7 +4,7 @@
 use std::{fmt::Debug, str::FromStr};
 
 use nilxone_api::activation::{
-    HandoffStep, SYNC_MAX_BYTES, SYNC_PART_BYTES, StepState, sync_digest,
+    ActivationKind, HandoffStep, SYNC_MAX_BYTES, SYNC_PART_BYTES, StepState, sync_digest,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
@@ -2534,6 +2534,14 @@ async fn hosted_clients_need_one_approval_and_keep_the_epoch() {
             "SELECT COUNT(*) FROM product_activation_requests"
         )
         .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &repository,
+            "SELECT COUNT(*) FROM product_login_requests WHERE status = 'admitted'"
+        )
+        .await,
         2
     );
     for name in ["telegram", "telegram-app", "telegram-web"] {
@@ -2569,6 +2577,181 @@ async fn hosted_clients_need_one_approval_and_keep_the_epoch() {
         .await
         .unwrap();
     assert_eq!(epoch(&repository).await, after_first + 1);
+}
+
+async fn login_status(repository: &PublicInfoRepository, id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM product_login_requests WHERE id = ?")
+        .bind(id)
+        .fetch_one(&repository.pool)
+        .await
+        .unwrap()
+}
+
+/// The chat active, and a browser waiting for its login approval.
+async fn waiting_browser() -> (PublicInfoRepository, String, String, String) {
+    let repository = repository().await;
+    assert!(sign_in(&repository, "bond", "telegram", TELEGRAM, NOW, DAY).await);
+    assert!(
+        !sign_in(
+            &repository,
+            "bond",
+            "telegram-web",
+            "Mac · Safari",
+            NOW,
+            DAY
+        )
+        .await
+    );
+    let (chat, web) = (token("telegram"), token("telegram-web"));
+    let id = ask(&repository, &web, NOW).await;
+    (repository, chat, web, id)
+}
+
+#[tokio::test]
+async fn a_login_is_not_a_transfer_and_takes_no_activation_slot() {
+    let (repository, chat, web, id) = waiting_browser().await;
+    // Asking again is the same request.
+    assert_eq!(ask(&repository, &web, NOW + 1).await, id);
+    let asked = state(&repository, &chat, NOW).await.request.unwrap();
+    assert_eq!(asked.kind, ActivationKind::Login);
+    assert_eq!(asked.progress, None);
+
+    // A device may ask beside it: neither supersedes the other.
+    assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
+    let phone = ask(&repository, &token("phone"), NOW).await;
+    assert_eq!(login_status(&repository, &id).await, "pending");
+    let shown = state(&repository, &chat, NOW).await.request.unwrap();
+    assert_eq!(
+        (shown.kind, shown.id),
+        (ActivationKind::Device, phone.clone())
+    );
+
+    let answer = repository
+        .approve_activation(&chat, &id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(answer.state, ClientState::AuthenticatedActive);
+    assert_eq!(answer.request, None);
+    // A second tap is not an error.
+    repository
+        .approve_activation(&chat, &id, NOW)
+        .await
+        .unwrap();
+    // Admitted, it is one of the hosted clients that answer for the phone.
+    let admitted = state(&repository, &web, NOW).await;
+    assert_eq!(admitted.state, ClientState::ApprovalRequested);
+    assert_eq!(
+        admitted.request.map(|request| request.id),
+        Some(phone.clone())
+    );
+    assert_eq!(status_of(&repository, &phone).await, "pending");
+}
+
+#[tokio::test]
+async fn a_waiting_login_cannot_admit_itself_and_every_ending_grants_nothing() {
+    let (repository, chat, web, id) = waiting_browser().await;
+    assert_eq!(
+        refused(repository.approve_activation(&web, &id, NOW).await),
+        ActivationRefusal::RequestNotFound
+    );
+    let answer = repository
+        .decline_activation(&chat, &id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(answer.state, ClientState::AuthenticatedActive);
+    assert_eq!(
+        state(&repository, &web, NOW).await.state,
+        ClientState::ActivationRejected
+    );
+    assert_eq!(
+        refused(repository.approve_activation(&chat, &id, NOW).await),
+        ActivationRefusal::StepRefused
+    );
+
+    let id = ask(&repository, &web, NOW + 1).await;
+    repository
+        .cancel_activation(&web, &id, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(login_status(&repository, &id).await, "cancelled");
+
+    let id = ask(&repository, &web, NOW + 2).await;
+    let late = NOW + 2 + RESPOND_SECONDS;
+    assert_eq!(
+        state(&repository, &web, late).await.state,
+        ClientState::ActivationExpired
+    );
+    assert_eq!(
+        refused(repository.approve_activation(&chat, &id, late).await),
+        ActivationRefusal::StepRefused
+    );
+
+    // The last approver leaving voids it.
+    let id = ask(&repository, &web, late).await;
+    repository.close_session(&chat, late).await.unwrap();
+    assert_eq!(
+        state(&repository, &web, late).await.state,
+        ClientState::SignInRequired
+    );
+    assert_eq!(login_status(&repository, &id).await, "interrupted");
+    assert_eq!(active_clients(&repository).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_agreed_transfer_voids_waiting_logins_and_takes_no_new_one() {
+    let (repository, chat, web, login) = waiting_browser().await;
+    assert!(!sign_in(&repository, "bond", "phone", "Pixel · App", NOW, DAY).await);
+    let phone = ask(&repository, &token("phone"), NOW).await;
+    repository
+        .approve_activation(&chat, &phone, NOW)
+        .await
+        .unwrap();
+    // The chat keeps no device state: its agreement switched at once, or the
+    // request is in flight. Either way the login grants nothing.
+    assert!(
+        repository
+            .approve_activation(&chat, &login, NOW)
+            .await
+            .is_err()
+    );
+    assert!(!can_write(&repository, &web, NOW).await);
+}
+
+#[tokio::test]
+async fn signing_in_again_on_an_active_browser_keeps_it_active() {
+    let (repository, chat, web, id) = waiting_browser().await;
+    repository
+        .approve_activation(&chat, &id, NOW)
+        .await
+        .unwrap();
+    let before = epoch(&repository).await;
+    let owner = repository
+        .restore_session(&web, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let again = token("telegram-web-again");
+    assert!(
+        repository
+            .open_session_for_test(
+                &owner,
+                &again,
+                false,
+                "Mac · Safari",
+                "",
+                Some(&web),
+                NOW + 1,
+                NOW + DAY,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(epoch(&repository).await, before);
+    assert_eq!(
+        state(&repository, &again, NOW + 1).await.state,
+        ClientState::AuthenticatedActive
+    );
+    assert!(can_write(&repository, &chat, NOW + 1).await);
 }
 
 #[tokio::test]

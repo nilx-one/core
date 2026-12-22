@@ -43,7 +43,7 @@ const LOGIN_LIFETIME_SECONDS: i64 = 300;
 /// How long a verified callback waits for the sender's confirmation.
 const CONFIRMATION_LIFETIME_SECONDS: i64 = 300;
 /// The label a Telegram chat session shows to the owner's other clients.
-pub const TELEGRAM_CHAT_CLIENT_LABEL: &str = "Bot — Telegram (ОС невідома)";
+pub const TELEGRAM_CHAT_CLIENT_LABEL: &str = "Bot — Telegram";
 const UPDATE_RETENTION_SECONDS: i64 = 86_400;
 
 #[derive(Debug, thiserror::Error)]
@@ -464,7 +464,7 @@ impl PublicInfoRepository {
                 token_hash: &token_hash,
                 device: nilxone_api::activation::HOSTED_DEVICE,
                 client_label: TELEGRAM_CHAT_CLIENT_LABEL,
-                client_place: "місто невідоме",
+                client_place: "",
                 asks: false,
             },
             previous.as_deref(),

@@ -519,9 +519,25 @@ fn transfer_percent(total: u64, uploaded: u64, delivered: u64) -> u8 {
     u8::try_from(done / u128::from(total)).unwrap_or(99)
 }
 
+/// What a request asks for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationKind {
+    /// Another device takes over: confirm, sync and switch.
+    #[default]
+    Device,
+    /// A new hosted sign-in waits to be admitted beside the active clients.
+    /// Approving moves no device and has no progress.
+    Login,
+}
+
 /// One request, as the caller sees it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ActivationRequestView {
+    /// What it asks for. A client draws a sign-in prompt for
+    /// [`ActivationKind::Login`] and the transfer card otherwise.
+    #[serde(default)]
+    pub kind: ActivationKind,
     /// The request's id.
     pub id: String,
     /// Which side the caller is.
@@ -550,6 +566,9 @@ impl ActivationRequestView {
     /// Whether `progress` is what [`HandoffProgress::project`] gives for this
     /// request's own status and byte counts.
     fn progress_is_consistent(&self) -> bool {
+        if self.kind == ActivationKind::Login {
+            return self.progress.is_none();
+        }
         let expected = match &self.progress {
             Some(progress) => HandoffProgress::project(
                 self.status,

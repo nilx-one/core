@@ -5,6 +5,7 @@
   "client_label": "Mac · Safari",
   "active_client_label": "iPhone · Telegram",
   "request": {
+    "kind": "device",
     "id": "0123456789abcdef0123456789abcdef",
     "role": "requester",
     "status": "syncing",

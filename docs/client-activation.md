@@ -19,7 +19,7 @@ What the current code does not do yet, and the target it moves to:
 
 | Area | Code today | Target (0x1 #98–#100) |
 | --- | --- | --- |
-| Hosted clients | Every hosted session is active while the hosted device holds the `active` key; a hosted sign-in joins by authentication alone and sends no request, except during a freeze, when it opens inactive. Any active hosted session answers a request, and one leaving or running out hands the request to another that stays. The switch moves `active_device` to the asking client's device and, back to hosted, activates every live hosted session. | The signing authority moves with the switch as well (see Signing authority). |
+| Hosted clients | A new hosted sign-in beside an active hosted session waits for one of them to approve it, see [Hosted login approval](#hosted-login-approval). The device switch moves `active_device` to the asking client's device and activates only the asking session. | The signing authority moves with the switch as well (see Signing authority). |
 | Sign-in with no active session | Active only on the device that holds the Bond's `active` key (`public_profiles.active_device`: `hosted` or `native:<id>`), see [Sessions](#sessions). Every Bond is `hosted` today, so nothing changes until a native device exists; the rule is in place before it does. | Active only on the device that holds the `active` key. A native device holding it keeps it when every session ends; a sign-in elsewhere stays inactive and asks once the key holder is active, or goes through `REC-REQ`. |
 | Activation freeze | Enforced for experience carry, independent parked-state mutations, migration proof/confirmation/commit, new Bond provisioning and new requests (see [The freeze](#the-freeze)). Signing is not part of this code. | From approval to the end of a request that moves the active device, Core refuses every Bond write, the `active` device signs only the completing transition, and a session that signs in stays inactive until the request ends. |
 | Hosted actions | One order per Bond: every submission runs in one write transaction. A client-generated `action_id` (32 lowercase hex) makes a submission idempotent; the outcome is stored, and a repeat returns it and signs nothing. An `action_id` reused for another payload is refused. The signing key sits behind a port; a test double stands in. | Retention of the stored outcome is open in 0x1; here it is kept. The real signing service and the typed "no longer applies" refusal come with the hosted store. |
@@ -33,7 +33,7 @@ Each row is its own change. Until it lands, the sections below describe what the
 
 A Bond's signed-in clients are product sessions. A session is **active** or **inactive** and nothing else. The hosted clients (the chat, the Mini App, the browser) are one client: every hosted session is active together while the hosted device holds the `active` key. A native device is a client of its own, and at most one native session is active. Only active sessions act for the Bond.
 
-- A hosted sign-in is active when the hosted device holds the Bond's `active` key and no transfer is in flight: it joins the active hosted sessions and asks nobody. A native sign-in is active when its device holds the key and the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
+- A hosted sign-in is active when the hosted device holds the Bond's `active` key and no hosted session is active yet. Beside an active hosted session it starts inactive and needs a [hosted login approval](#hosted-login-approval). A native sign-in is active when its device holds the key and the Bond has no live active session. Otherwise it starts inactive and **asks the active client at once** (owner decision of 2026-11-29): the active client is told of the attempt, by device, host and coarse place, and answers within `RESPOND_SECONDS` (fifteen minutes). A password, an email or any other sign-in never takes activity away from another client.
 - A signed-in inactive session becomes active in one way: it asks, the active client agrees inside its own session, the active client uploads its data, the asking client fetches all of it and proves that, and only then Core switches.
 - Agreeing needs no second factor: no password again and no passkey. The two factors of a move between devices are the asking client's authentication (a password or a provider sign-in, none for a client that still holds the Bond's session) and this agreement on the active client.
 - There is no objection window, no other confirmation route and no recovery here. Recovery exists only through a BondChain (`REC-REQ`).
@@ -47,8 +47,8 @@ No active session never means no `active` key. When every session of a Bond ends
 
 - `client_label` names the device and host to the Bond's other clients, such as `iPhone · Telegram`: at most 80 bytes, no control characters. The host derives it; Core only stores it.
 - `client_place` is where the client signed in from, coarse, such as `Kyiv, UA`: the same bounds, empty when unknown. The host reads it from its edge's location headers (city and country); Core stores it and shows it to the owner's other clients, and trusts it for nothing.
-- A session that opens inactive makes its request in the same transaction (`request_activation` as below). A refusal, such as the hourly limit or a transfer in flight (`activation_frozen`), never refuses the sign-in: the session stays inactive and may still ask itself once the freeze ends. The Telegram chat's sign-in does not ask (see below).
-- `supersede_token_hash` is the session the same browser presented when it signed in again. It is closed first, in the same transaction, so signing in again on the active client keeps it active. A session of another Bond is never closed this way.
+- A session that opens inactive makes its request in the same transaction: a login request beside a hosted client, a device activation otherwise. A refusal, such as the hourly limit or a transfer in flight (`activation_frozen`), never refuses the sign-in: the session stays inactive and may ask itself once the freeze ends.
+- `supersede_token_hash` is the session the same browser presented when it signed in again. It is closed first, in the same transaction. If it was active on the same device, the new session is active without a new approval, unless a transfer is in flight. A session of another Bond is never closed this way.
 - `close_session(token_hash, now)` is sign-out. It ends the session's part in an open request: the asking client leaving cancels it, the active client leaving interrupts it. When the active client signs out, the Bond has no active client until the next sign-in.
 - `restore_session` restores inactive sessions too. An inactive session identifies its owner and may read.
 
@@ -91,9 +91,21 @@ An inactive session asks with `request_activation`. The request binds the asking
 - There is no background sweep. Every read and every step first applies what is due on the request: a lapsed deadline, a session that is gone, an epoch that moved on.
 - A second approve, decline, cancel or complete answers what the first one did.
 
-### A chat does not ask
+## Hosted login approval
 
-The Telegram chat never asks: since the owner decision of 2026-11-26 it signs in inactive, and a request has no client without device state on the asking side. The earlier path (a chat that asked, and whose upload was parked for the owner at the switch) is gone.
+A new hosted sign-in (a browser, the Mini App or the Telegram chat) beside an active hosted session is not a device activation. It has its own table, `product_login_requests`, and answers on the activation routes with `request.kind = login` (`device` for everything else). A client draws a sign-in prompt for it, never the transfer card: it has no steps and no percentage.
+
+- One pending request per waiting session. It does not take the Bond's activation slot and neither supersedes nor is superseded by a device activation or another login.
+- It binds the asking session, the session epoch and a deadline of `RESPOND_SECONDS`. Each Bond may open `REQUESTS_PER_HOUR` login requests an hour, counted apart from activations.
+- Any active hosted session of the Bond may approve or decline it; the asking session may only cancel. Approving activates the asking session alone and moves no device, epoch or other session.
+- No request is made during a freeze, and an approval during one is refused. Agreeing to a transfer interrupts every pending login. So does an epoch change or the last hosted session leaving.
+- The requester reads `activation_pending`, then `authenticated_active`, `activation_rejected`, `activation_cancelled`, `activation_expired` or `activation_interrupted`. An approver reads `approval_requested`, oldest login first, after any device request it must answer.
+- An inactive hosted session that asks by `request_activation` while a hosted client is active gets a login request.
+- A login nobody answered is reported to an active Telegram chat as a missed sign-in attempt.
+
+### The Telegram chat
+
+The chat signs in like any hosted client: beside an active one it asks for a login approval, and an active chat approves or declines others from the bot (`docs/bot-notifications.md`). The bot is told of a login request only when a chat of the Bond is active.
 
 **Upgrade.** Opening a store that still has the retired `requester_keeps_state` column cancels every open request with it set to 0, in one transaction and through the same cleanup as any final status: it becomes `cancelled` and its uploaded parts are deleted. The column is dropped in the same transaction. Completed requests, parked data, the active client and requests the chat answers as the approver are left as they are.
 
@@ -104,7 +116,7 @@ Owner decisions of 2026-11-26:
 - The parked data stays as long as it is needed: until activity moves to a client that keeps its state on its device, and that client has applied it. There is no expiry.
 - Fresh data always overwrites a device's local copy, atomically, once the switch can no longer be undone.
 
-Every other rule here holds, including the hourly limit and that a password sign-in alone never takes activity away. The chat does not ask by itself when it signs in while another client is active: the Telegram chat and the Mini App are to share one session (`docs/telegram-bot-ais-login.md`).
+Every other rule here holds, including the hourly limit and that a password sign-in alone never takes activity away.
 
 ### When a hosted client is the active client
 

@@ -193,20 +193,15 @@ after `/login`, about every 2.5 seconds while the browser step runs, so the
 chat shows the result without a press. A different
 sender, chat, workload or message, an expired or a used confirmation returns
 `None`. Otherwise Core deletes the confirmation, attaches the profile by
-`(issuer, subject)` and opens a session labelled `Telegram · Chat`:
+`(issuer, subject)` and opens a session labelled `Bot — Telegram`:
 
 - Single Active Client holds across all of the owner's clients in the same
-  product database. The chat is active only when no other client is; when the
-  Mini App or a browser is active, the chat signs in inactive and stays so
-  until the shared Telegram session exists.
-- The chat never asks to take activity by itself. Owner decision of
-  2026-11-26: the Telegram chat and the Mini App share one session, so a chat
-  asking the Mini App of the same Telegram account would hand activity to
-  itself. Until that shared session exists, the chat signs in inactive beside
-  another active client, and the page reports it signed in: every state of a
-  live chat session but its own open request is `signed_in`. A device that
-  asks while the chat is active is approved in the chat
-  (`docs/bot-notifications.md`).
+  product database, and the hosted clients act together: beside an active
+  hosted session the chat asks for a hosted login approval
+  (`docs/client-activation.md`) and is active once one of them admits it.
+  While it waits, the page reports `awaiting_approval`; any other state of a
+  live chat session is `signed_in`. An active chat approves or declines other
+  logins and device requests (`docs/bot-notifications.md`).
 - A new confirmation in the same chat replaces that chat's previous session
   in the same transaction, so signing in again on the active chat keeps it
   active.

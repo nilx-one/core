@@ -11,14 +11,16 @@
 //! session epoch; a step by anyone else finds no request.
 
 use nilxone_api::activation::{
-    ActivationRefusal, ActivationRequestView, ActivationRole, ActivationState, ActivationStatus,
-    ClientState, HandoffProgress, MissedAttemptView, ParkedView, REQUESTS_PER_HOUR,
-    RESPOND_SECONDS, SYNC_SECONDS, SyncDigest, UPLOAD_SECONDS, UploadPartQuery, is_request_id,
-    is_sync_digest, sync_part_len,
+    ActivationKind, ActivationRefusal, ActivationRequestView, ActivationRole, ActivationState,
+    ActivationStatus, ClientState, HandoffProgress, MissedAttemptView, ParkedView,
+    REQUESTS_PER_HOUR, RESPOND_SECONDS, SYNC_SECONDS, SyncDigest, UPLOAD_SECONDS, UploadPartQuery,
+    is_request_id, is_sync_digest, sync_part_len,
 };
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction, sqlite::SqliteRow};
 
 use super::{PublicInfoRepository, TransitionSigner, device_transition};
+
+mod login;
 
 const HOUR_SECONDS: i64 = 60 * 60;
 const REQUEST_COLUMNS: &str = "id, requester_token_hash, approver_token_hash, requester_label, \
@@ -77,6 +79,7 @@ struct Request {
 impl Request {
     fn view(&self, role: ActivationRole) -> Result<ActivationRequestView, sqlx::Error> {
         Ok(ActivationRequestView {
+            kind: ActivationKind::Device,
             id: self.id.clone(),
             role,
             status: self.status,
@@ -579,6 +582,10 @@ async fn request(
     if session.active {
         return Err(ActivationRefusal::AlreadyActive.into());
     }
+    if login::applies(connection, &session, now).await? {
+        login::request(connection, &session, now).await?;
+        return state_with(connection, &session, now, None).await;
+    }
     let open = match open_request(connection, &session).await? {
         Some(open) => Some(advance(connection, &session, open, now).await?),
         None => None,
@@ -676,6 +683,17 @@ async fn cancel(
     request_id: &str,
     now: i64,
 ) -> Step<ActivationState> {
+    if let Some(state) = login::answer(
+        connection,
+        token_hash,
+        request_id,
+        login::Answer::Cancel,
+        now,
+    )
+    .await?
+    {
+        return Ok(state);
+    }
     let (session, mut request) = step_request(
         connection,
         token_hash,
@@ -703,6 +721,17 @@ async fn approve(
     request_id: &str,
     now: i64,
 ) -> Step<ActivationState> {
+    if let Some(state) = login::answer(
+        connection,
+        token_hash,
+        request_id,
+        login::Answer::Approve,
+        now,
+    )
+    .await?
+    {
+        return Ok(state);
+    }
     let (session, mut request) = step_request(
         connection,
         token_hash,
@@ -718,31 +747,7 @@ async fn approve(
         // already, so agreeing is the switch. The asking client fetches the
         // parked data once it is active.
         ActivationStatus::Pending if !request.approver_keeps_state => {
-            if keeps_state(connection, &request.requester).await? {
-                switch_active_client(connection, signer, &session, &request, None, now).await?;
-            } else {
-                // Hosted admission is not a device switch. step_request checked
-                // both live sessions, the approver, the epoch and the deadline.
-                let admitted = sqlx::query(
-                    "UPDATE product_sessions SET active = 1
-                     WHERE token_hash = ? AND issuer = ? AND subject = ?
-                       AND device = 'hosted' AND active = 0 AND expires_at > ?
-                       AND EXISTS (SELECT 1 FROM public_profiles p
-                                   WHERE p.issuer = product_sessions.issuer
-                                     AND p.subject = product_sessions.subject
-                                     AND p.active_device = 'hosted' AND p.session_epoch = ?)",
-                )
-                .bind(&request.requester)
-                .bind(&session.issuer)
-                .bind(&session.subject)
-                .bind(now)
-                .bind(request.epoch)
-                .execute(&mut *connection)
-                .await?;
-                if admitted.rows_affected() != 1 {
-                    return Err(ActivationRefusal::RequestNotFound.into());
-                }
-            }
+            switch_active_client(connection, signer, &session, &request, None, now).await?;
             close(connection, &request.id, ActivationStatus::Completed, now).await?;
             request.status = ActivationStatus::Completed;
             let session = live_session(connection, token_hash, now).await?;
@@ -760,6 +765,7 @@ async fn approve(
             .bind(&request.id)
             .execute(&mut *connection)
             .await?;
+            login::interrupt_pending(connection, &session.issuer, &session.subject).await?;
         }
         _ => return Err(ActivationRefusal::StepRefused.into()),
     }
@@ -773,6 +779,17 @@ async fn decline(
     request_id: &str,
     now: i64,
 ) -> Step<ActivationState> {
+    if let Some(state) = login::answer(
+        connection,
+        token_hash,
+        request_id,
+        login::Answer::Decline,
+        now,
+    )
+    .await?
+    {
+        return Ok(state);
+    }
     let (session, mut request) = step_request(
         connection,
         token_hash,
@@ -1432,6 +1449,7 @@ pub(super) async fn settle_chat_requests(
         };
         advance(connection, &owner, request, now).await?;
     }
+    login::settle_due(connection, now).await?;
     Ok(())
 }
 
@@ -1536,40 +1554,16 @@ async fn state_with(
     now: i64,
     shown: Option<(ActivationRole, &Request)>,
 ) -> Step<ActivationState> {
-    let request = if let Some((role, request)) = shown {
-        Some(request.view(role)?)
-    } else if session.active {
-        match open_request(connection, session).await? {
-            Some(open) => {
-                let mut open = open;
-                keep_approver(connection, &mut open, now).await?;
-                let open = advance(connection, session, open, now).await?;
-                if open.status.is_open() && is_approver(connection, &open, session, now).await? {
-                    Some(open.view(ActivationRole::Approver)?)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
-    } else {
-        let last = sqlx::query(&format!(
-            "SELECT {REQUEST_COLUMNS} FROM product_activation_requests \
-             WHERE requester_token_hash = ? AND issuer = ? AND subject = ? \
-             ORDER BY created_at DESC, rowid DESC LIMIT 1"
-        ))
-        .bind(&session.token_hash)
-        .bind(&session.issuer)
-        .bind(&session.subject)
-        .fetch_optional(&mut *connection)
-        .await?;
-        match last {
-            Some(row) => {
-                let last = advance(connection, session, decode(&row)?, now).await?;
-                Some(last.view(ActivationRole::Requester)?)
-            }
-            None => None,
-        }
+    let request = match shown {
+        Some((role, request)) => Some(request.view(role)?),
+        None if session.active => match asked_of(connection, session, now).await? {
+            Some(open) => Some(open),
+            None => login::waiting_for(connection, session, now)
+                .await?
+                .map(|login| login.view(ActivationRole::Approver, &session.client_label))
+                .transpose()?,
+        },
+        None => asked_by(connection, session, now).await?,
     };
     let active_client_label = if session.active {
         None
@@ -1612,6 +1606,70 @@ async fn state_with(
         parked,
         missed_attempt,
     })
+}
+
+/// The open device activation this active session must answer.
+async fn asked_of(
+    connection: &mut SqliteConnection,
+    session: &Session,
+    now: i64,
+) -> Step<Option<ActivationRequestView>> {
+    let Some(mut open) = open_request(connection, session).await? else {
+        return Ok(None);
+    };
+    keep_approver(connection, &mut open, now).await?;
+    let open = advance(connection, session, open, now).await?;
+    if open.status.is_open() && is_approver(connection, &open, session, now).await? {
+        Ok(Some(open.view(ActivationRole::Approver)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The last request this inactive session made, of either kind.
+async fn asked_by(
+    connection: &mut SqliteConnection,
+    session: &Session,
+    now: i64,
+) -> Step<Option<ActivationRequestView>> {
+    let device = sqlx::query(&format!(
+        "SELECT {REQUEST_COLUMNS} FROM product_activation_requests \
+         WHERE requester_token_hash = ? AND issuer = ? AND subject = ? \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ))
+    .bind(&session.token_hash)
+    .bind(&session.issuer)
+    .bind(&session.subject)
+    .fetch_optional(&mut *connection)
+    .await?
+    .map(|row| decode(&row))
+    .transpose()?;
+    let login = login::own(connection, session, now).await?;
+    if let Some(login) = login.filter(|login| {
+        device
+            .as_ref()
+            .is_none_or(|device| login.created_at >= device.created_at)
+    }) {
+        let active_label = sqlx::query_scalar::<_, String>(
+            "SELECT client_label FROM product_sessions \
+             WHERE issuer = ? AND subject = ? AND active = 1 AND expires_at > ? \
+             ORDER BY created_at, token_hash LIMIT 1",
+        )
+        .bind(&session.issuer)
+        .bind(&session.subject)
+        .bind(now)
+        .fetch_optional(&mut *connection)
+        .await?
+        .unwrap_or_default();
+        return Ok(Some(login.view(ActivationRole::Requester, &active_label)?));
+    }
+    match device {
+        Some(device) => {
+            let device = advance(connection, session, device, now).await?;
+            Ok(Some(device.view(ActivationRole::Requester)?))
+        }
+        None => Ok(None),
+    }
 }
 
 /// The owner's latest missed sign-in attempt, if it was not dismissed.
@@ -1746,6 +1804,7 @@ pub(super) async fn end_session(
             close(connection, &id, outcome, now).await?;
         }
     }
+    login::cancel_of(connection, token_hash).await?;
     sqlx::query("DELETE FROM product_sessions WHERE token_hash = ?")
         .bind(token_hash)
         .execute(&mut *connection)

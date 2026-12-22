@@ -182,3 +182,30 @@ CREATE TABLE IF NOT EXISTS product_device_transitions (
     UNIQUE (issuer, subject, transition_id),
     FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
 ) STRICT;
+
+-- Hosted login approvals: a new hosted sign-in waiting for an active hosted
+-- session to admit it. Separate from the activation requests above: it takes
+-- no activation slot, moves no device and carries no data. One pending per
+-- requesting session.
+CREATE TABLE IF NOT EXISTS product_login_requests (
+    id TEXT PRIMARY KEY NOT NULL COLLATE BINARY CHECK (length(id) = 32),
+    issuer TEXT NOT NULL COLLATE BINARY,
+    subject TEXT NOT NULL COLLATE BINARY,
+    requester_token_hash TEXT NOT NULL COLLATE BINARY,
+    requester_label TEXT NOT NULL,
+    requester_place TEXT NOT NULL DEFAULT '',
+    epoch INTEGER NOT NULL CHECK (epoch >= 0),
+    status TEXT NOT NULL CHECK (status IN (
+        'pending', 'admitted', 'declined', 'cancelled', 'expired', 'interrupted'
+    )),
+    created_at INTEGER NOT NULL CHECK (created_at >= 0),
+    deadline INTEGER NOT NULL,
+    FOREIGN KEY (issuer, subject) REFERENCES public_profiles (issuer, subject) ON DELETE CASCADE
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS product_login_requests_one_pending
+ON product_login_requests (requester_token_hash)
+WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS product_login_requests_by_owner
+ON product_login_requests (issuer, subject, created_at);

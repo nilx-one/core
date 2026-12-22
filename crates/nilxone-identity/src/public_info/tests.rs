@@ -115,6 +115,7 @@ async fn separate_database_and_subject_attachment_preserve_experience_across_ren
             "product_activation_sync",
             "product_device_transitions",
             "product_hosted_actions",
+            "product_login_requests",
             "product_missed_sign_ins",
             "product_parked_payload_parts",
             "product_parked_payloads",
