@@ -880,7 +880,20 @@ async fn open_session_in(
     .bind(now)
     .execute(&mut *transaction)
     .await?;
+    // Signing in again on an already active surface resumes it: no new
+    // approval, though other hosted sessions stay active beside it.
+    let mut resumed = false;
     if let Some(previous) = supersede_token_hash.filter(|previous| *previous != token_hash) {
+        resumed = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM product_sessions WHERE token_hash = ? \
+             AND issuer = ? AND subject = ? AND device = ? AND active = 1)",
+        )
+        .bind(previous)
+        .bind(&owner.issuer)
+        .bind(&owner.subject)
+        .bind(new.device)
+        .fetch_one(&mut *transaction)
+        .await?;
         activation::end_session(
             transaction,
             previous,
@@ -911,25 +924,11 @@ async fn open_session_in(
     .fetch_optional(&mut *transaction)
     .await?
     .unwrap_or(false);
-    // The hosted clients are one client: while the hosted device holds the
-    // key, a hosted sign-in joins the active ones without a request, unless
-    // a transfer is in flight. A native device has one active session.
-    let hosted = new.device == nilxone_api::activation::HOSTED_DEVICE;
-    let active = holds_key
-        && if hosted {
-            let native_is_active = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM product_sessions \
-                 WHERE issuer = ? AND subject = ? AND active = 1 AND device <> 'hosted')",
-            )
-            .bind(&owner.issuer)
-            .bind(&owner.subject)
-            .fetch_one(&mut *transaction)
-            .await?;
-            !native_is_active
-                && !activation::is_frozen(transaction, &owner.issuer, &owner.subject, now).await?
-        } else {
-            !another_is_active
-        };
+    // A new surface must be admitted by an existing active session.
+    // A first sign-in still cannot take the key from another device.
+    let resumed =
+        resumed && !activation::is_frozen(transaction, &owner.issuer, &owner.subject, now).await?;
+    let active = holds_key && (!another_is_active || resumed);
     // The profile is re-read inside the insert: a session is never
     // opened for a binding that no longer exists.
     let opened = sqlx::query(
@@ -963,11 +962,11 @@ async fn open_session_in(
         return Err(PublicInfoError::ProfileGone);
     }
     if active {
-        // Joining the hosted clients that are active changes no device.
+        // Resuming beside other active clients moves nothing.
         if !another_is_active {
             activation::advance_epoch(transaction, &owner.issuer, &owner.subject).await?;
         }
-    } else if new.asks {
+    } else if new.asks || (holds_key && another_is_active) {
         activation::ask_on_sign_in(transaction, token_hash, now).await?;
     }
     Ok(active)

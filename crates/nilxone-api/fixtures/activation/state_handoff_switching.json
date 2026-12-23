@@ -5,6 +5,7 @@
   "client_label": "iPhone · Telegram",
   "active_client_label": null,
   "request": {
+    "kind": "device",
     "id": "0123456789abcdef0123456789abcdef",
     "role": "approver",
     "status": "syncing",

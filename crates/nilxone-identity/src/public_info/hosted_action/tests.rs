@@ -79,6 +79,16 @@ async fn a_duplicate_from_two_hosted_clients_signs_once() {
     let repository = repository().await;
     let chat = sign_in(&repository, "bond", "telegram", false).await;
     let web = sign_in(&repository, "bond", "hosted-web", false).await;
+    let request = repository
+        .activation_state(&token("hosted-web"), NOW)
+        .await
+        .unwrap()
+        .request
+        .unwrap();
+    repository
+        .approve_activation(&token("telegram"), &request.id, NOW)
+        .await
+        .unwrap();
     let signer = CountingSigner::new();
     let first = repository
         .submit_hosted_action(&chat, ACTION, b"do it", &signer, NOW)

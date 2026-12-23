@@ -43,7 +43,7 @@ const LOGIN_LIFETIME_SECONDS: i64 = 300;
 /// How long a verified callback waits for the sender's confirmation.
 const CONFIRMATION_LIFETIME_SECONDS: i64 = 300;
 /// The label a Telegram chat session shows to the owner's other clients.
-pub const TELEGRAM_CHAT_CLIENT_LABEL: &str = "Telegram · Chat";
+pub const TELEGRAM_CHAT_CLIENT_LABEL: &str = "Bot — Telegram";
 const UPDATE_RETENTION_SECONDS: i64 = 86_400;
 
 #[derive(Debug, thiserror::Error)]
@@ -472,12 +472,8 @@ impl PublicInfoRepository {
             expires_sql,
         )
         .await?;
-        // The password signs the chat in; it never asks to take activity by
-        // itself. The Telegram chat and the Mini App are to share one session
-        // (owner decision of 2026-11-26), so a chat that asked the Mini App
-        // of the same Telegram account would hand activity to itself. Until
-        // that shared session exists, the chat stays inactive beside another
-        // active client.
+        // Hosted admission is requested by open_session_in. A chat cannot
+        // initiate a native transfer automatically.
         sqlx::query(
             "INSERT INTO telegram_chat_sessions (workload_subject, actor_id, token_hash)
              VALUES (?, ?, ?)
