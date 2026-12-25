@@ -117,9 +117,12 @@ fn seeds(rarity: RarityV3) -> u16 {
     }
 }
 
+/// Half side of the central cell, about 10 by 10 m around the observer.
+const HERE_HALF_SIDE_CM: i128 = 500;
+
 fn sector(x: i128, y: i128) -> &'static str {
     let (a, b) = (x.abs(), y.abs());
-    if a + b == 0 {
+    if a.max(b) <= HERE_HALF_SIDE_CM {
         return "here";
     }
     // Compare with tan(22.5 degrees) without trigonometric boundary drift.
