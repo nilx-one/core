@@ -9,6 +9,13 @@
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
+/// Evaluate the private exploration v1 contract.
+#[must_use]
+#[wasm_bindgen]
+pub fn exploration_v1(request: &str) -> String {
+    nilxone_contracts::exploration_v1(request)
+}
+
 /// Returns the authored activity-zone catalog as JSON.
 #[must_use]
 #[wasm_bindgen]
@@ -375,6 +382,17 @@ mod tests {
             super::apply_inventory_command("", r#"{"op":"finish_craft"}"#, "01"),
             r#"{"error":"invalid","ok":false}"#
         );
+    }
+
+    #[test]
+    fn exploration_projection_matches_core() {
+        let request = concat!(
+            r#"{"radar":{"observer":"manual_bond","signals":[],"#,
+            r#""at":{"latitude_e7":"0","longitude_e7":"0"}}}"#
+        );
+        let result = super::exploration_v1(request);
+        assert!(result.contains("sectors"));
+        assert_eq!(result, nilxone_contracts::exploration_v1(request));
     }
 
     #[test]
