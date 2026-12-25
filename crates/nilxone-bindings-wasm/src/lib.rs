@@ -9,6 +9,13 @@
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
+/// Evaluate the private exploration v1 contract.
+#[must_use]
+#[wasm_bindgen]
+pub fn exploration_v1(request: &str) -> String {
+    nilxone_contracts::exploration_v1(request)
+}
+
 /// Returns the authored activity-zone catalog as JSON.
 #[must_use]
 #[wasm_bindgen]

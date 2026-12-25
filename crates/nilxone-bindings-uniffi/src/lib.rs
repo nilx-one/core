@@ -7,6 +7,13 @@
 //! They do not create identity, authority, a Bond, a `BondChain`, reciprocity, or
 //! any product state.
 
+/// Evaluate the private exploration v1 contract.
+#[must_use]
+#[uniffi::export]
+pub fn exploration_v1(request: &str) -> String {
+    nilxone_contracts::exploration_v1(request)
+}
+
 /// Returns the authored activity-zone catalog as JSON.
 #[must_use]
 #[uniffi::export]
