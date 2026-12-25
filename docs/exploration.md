@@ -25,8 +25,10 @@ validators. Within 30 m the nearest signal in each compass sector wins;
 distance at centimetre precision breaks ties before lexicographic ID. The
 separate selected projection follows the original ID even if another
 candidate wins that sector. Null means the selection is currently absent
-from the projection. Coincident targets are here. Within 15 m the view
-also contains inspect and refusal. Strict trail pickup reach and inclusive
+from the projection. The central cell, at most 5 m east or west and 5 m
+north or south of the observer (about 10 by 10 m), is here: it has no
+compass direction and shows only its nearest signal, under the same tie
+rules. Within 15 m the view also contains inspect and refusal. Strict trail pickup reach and inclusive
 cell-orb reach remain distinct; inspect does not authorize pickup. Seed
 amounts 10/30/50/100/150 are proposed previews, never wallet grants.
 

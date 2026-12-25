@@ -110,18 +110,18 @@ fn pause_restart_and_stale_requests_cannot_complete_work_twice() {
 
 #[test]
 fn all_directions_and_wrapped_longitude() {
-    assert_eq!(sector(0, 0), "here");
-    assert_eq!(sector(0, 1), "n");
-    assert_eq!(sector(1, 1), "ne");
-    assert_eq!(sector(1, 0), "e");
-    assert_eq!(sector(1, -1), "se");
-    assert_eq!(sector(0, -1), "s");
-    assert_eq!(sector(-1, -1), "sw");
-    assert_eq!(sector(-1, 0), "w");
-    assert_eq!(sector(-1, 1), "nw");
+    let far = HERE_HALF_SIDE_CM + 1;
+    assert_eq!(sector(0, far), "n");
+    assert_eq!(sector(far, far), "ne");
+    assert_eq!(sector(far, 0), "e");
+    assert_eq!(sector(far, -far), "se");
+    assert_eq!(sector(0, -far), "s");
+    assert_eq!(sector(-far, -far), "sw");
+    assert_eq!(sector(-far, 0), "w");
+    assert_eq!(sector(-far, far), "nw");
     let input = json!({"radar":{
-        "observer":"manual_bond","at":at(1_799_999_999,0),
-        "signals":[signal("a",-1_799_999_999,0)]
+        "observer":"manual_bond","at":at(1_799_999_500,0),
+        "signals":[signal("a",-1_799_999_500,0)]
     }});
     assert_eq!(run(&input)["sectors"]["e"]["id"], "a");
 }
@@ -186,4 +186,21 @@ fn cell_radar_updates_sectors_and_retains_selected_cell() {
     input["cell_radar"]["at"] = at(1300, 850);
     assert_eq!(run(&input)["selected"]["distance_m"], 5);
     assert_eq!(run(&input)["selected"]["at_reveal_distance"], false);
+}
+
+#[test]
+fn central_cell_shows_only_the_nearest() {
+    for (x, y) in [(0, 0), (500, 500), (-500, -500), (500, -500)] {
+        assert_eq!(sector(x, y), "here");
+    }
+    // About 2 m north, 3 m west and 4 m east: one cell, one answer.
+    let mut input = json!({"radar":{
+        "observer":"manual_bond","at":at(0,0),
+        "signals":[signal("c",360,0),signal("b",-270,0),signal("a",0,180)]
+    }});
+    let result = run(&input);
+    assert_eq!(result["sectors"].as_object().unwrap().len(), 1);
+    assert_eq!(result["sectors"]["here"]["id"], "a");
+    input["radar"]["signals"] = json!([signal("b", 0, 180), signal("a", 180, 0)]);
+    assert_eq!(run(&input)["sectors"]["here"]["id"], "a");
 }
