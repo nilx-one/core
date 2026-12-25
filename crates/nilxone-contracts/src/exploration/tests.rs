@@ -49,7 +49,10 @@ fn inspect_is_distinct_from_claim_and_range_is_bounded() {
         let distance = distance_meters(origin, GeoCoordinate::new(0, y).unwrap());
         let result = run(&input);
         assert_eq!(result["sectors"]["n"].is_object(), distance <= 30);
-        assert_eq!(result["sectors"]["n"]["inspect"].is_object(), distance <= 15);
+        assert_eq!(
+            result["sectors"]["n"]["inspect"].is_object(),
+            distance <= 15
+        );
         if distance <= 15 {
             assert_eq!(result["sectors"]["n"]["inspect"]["amount"], 30);
         }
