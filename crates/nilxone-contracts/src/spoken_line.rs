@@ -299,6 +299,14 @@ pub(crate) fn cosine_millionths(absolute_latitude_e7: i64) -> i128 {
 /// used for navigation or for anything that needs a geodesic.
 #[must_use]
 pub fn distance_meters(from: GeoCoordinate, to: GeoCoordinate) -> u32 {
+    let (east_cm, north_cm) = local_offset_cm(from, to);
+    let squared = (north_cm * north_cm + east_cm * east_cm).unsigned_abs();
+    let meters = squared.isqrt() / 100;
+    u32::try_from(meters).unwrap_or(u32::MAX)
+}
+
+/// Signed east/north offsets for the shared local distance approximation.
+pub(crate) fn local_offset_cm(from: GeoCoordinate, to: GeoCoordinate) -> (i128, i128) {
     let full_turn = 360 * i64::from(GEO_COORDINATE_E7_SCALE);
     let half_turn = full_turn / 2;
     let mut delta_longitude = i64::from(to.longitude_e7()) - i64::from(from.longitude_e7());
@@ -314,9 +322,7 @@ pub fn distance_meters(from: GeoCoordinate, to: GeoCoordinate) -> u32 {
     let east_cm =
         i128::from(delta_longitude) * CENTIMETERS_PER_DEGREE * cosine_millionths(middle_latitude)
             / (E7 * COSINE_SCALE);
-    let squared = (north_cm * north_cm + east_cm * east_cm).unsigned_abs();
-    let meters = squared.isqrt() / 100;
-    u32::try_from(meters).unwrap_or(u32::MAX)
+    (east_cm, north_cm)
 }
 
 /// Whether a listener at `listener` can hear a speaker at `speaker`.

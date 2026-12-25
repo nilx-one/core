@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{GeoCoordinate, RarityV3};
+use crate::{GeoCoordinate, RarityV3, distance_meters, spoken_line::local_offset_cm};
 
 mod pacing;
 
@@ -33,7 +33,7 @@ enum Source {
 enum Find {
     Seeds { source: Source },
     Item { catalog_id: String },
-    Orb,
+    Orb {},
 }
 
 #[derive(Deserialize)]
@@ -44,6 +44,7 @@ struct Signal {
     rarity: String,
     find: Find,
     /// Current verdict from the owning reach, subscription and capacity rules.
+    #[serde(deserialize_with = "Option::deserialize")]
     refusal: Option<String>,
 }
 
@@ -56,6 +57,56 @@ struct Radar {
     selected: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cell {
+    id: String,
+    at: GeoCoordinate,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CellRadar {
+    at: GeoCoordinate,
+    cells: Vec<Cell>,
+    selected: Option<String>,
+}
+
+fn cell_view(cell: &Cell, distance: u32) -> Value {
+    json!({"id":cell.id,"distance_m":distance,"at_reveal_distance":distance < 5})
+}
+
+fn project_cells(input: &CellRadar) -> Option<Value> {
+    let mut ids = BTreeSet::new();
+    let mut nearest = BTreeMap::new();
+    let mut selected = Value::Null;
+    for cell in &input.cells {
+        if cell.id.trim().is_empty() || !ids.insert(&cell.id) {
+            return None;
+        }
+        let distance = distance_meters(input.at, cell.at);
+        if distance > 30 {
+            continue;
+        }
+        let (x, y) = local_offset_cm(input.at, cell.at);
+        let direction = sector(x, y);
+        if input.selected.as_ref() == Some(&cell.id) {
+            selected = cell_view(cell, distance);
+            selected["direction"] = json!(direction);
+        }
+        let key = (x * x + y * y, &cell.id);
+        let entry = nearest.entry(direction).or_insert((key, cell, distance));
+        if key < entry.0 {
+            *entry = (key, cell, distance);
+        }
+    }
+    let mut sectors = json!({});
+    for (direction, (_, cell, distance)) in nearest {
+        sectors[direction] = cell_view(cell, distance);
+    }
+    Some(json!({"observer":"spectate_avaia","sectors":sectors,"selected":selected}))
+}
+
 fn seeds(rarity: RarityV3) -> u16 {
     match rarity {
         RarityV3::Common => 10,
@@ -66,23 +117,7 @@ fn seeds(rarity: RarityV3) -> u16 {
     }
 }
 
-// Local tangent plane in micrometres. Wrap longitude at the antimeridian.
-// Even a half-world delta fits exactly in f64 before scaling.
-fn offset(origin: GeoCoordinate, target: GeoCoordinate) -> Option<(i64, i64)> {
-    let dx = i64::from(target.longitude_e7()) - i64::from(origin.longitude_e7());
-    let dx = (dx + 1_800_000_000).rem_euclid(3_600_000_000) - 1_800_000_000;
-    let dy = target.latitude_e7() - origin.latitude_e7();
-    let mid = f64::from(target.latitude_e7() + origin.latitude_e7()) / 20_000_000.0;
-    let scale = libm::cos(mid.to_radians());
-    let east = i32::try_from(dx).ok()?;
-    #[allow(clippy::cast_possible_truncation)]
-    let x = libm::round(f64::from(east) * 11_119.5 * scale) as i64;
-    #[allow(clippy::cast_possible_truncation)]
-    let y = libm::round(f64::from(dy) * 11_119.5) as i64;
-    Some((x, y))
-}
-
-fn sector(x: i64, y: i64) -> &'static str {
+fn sector(x: i128, y: i128) -> &'static str {
     let (a, b) = (x.abs(), y.abs());
     if a + b == 0 {
         return "here";
@@ -102,9 +137,9 @@ fn sector(x: i64, y: i64) -> &'static str {
     }
 }
 
-fn view(signal: &Signal, rarity: RarityV3, squared: i64) -> Value {
+fn view(signal: &Signal, rarity: RarityV3, distance: u32) -> Value {
     let mut result = json!({"id": signal.id, "rarity": rarity.code()});
-    if squared <= 15_000_000_i64.pow(2) {
+    if distance <= 15 {
         result["inspect"] = match &signal.find {
             Find::Seeds { source } => {
                 let source = match source {
@@ -115,7 +150,7 @@ fn view(signal: &Signal, rarity: RarityV3, squared: i64) -> Value {
                 json!({"kind":"seeds","source":source,"amount":seeds(rarity)})
             }
             Find::Item { catalog_id } => json!({"kind":"item","catalog_id":catalog_id}),
-            Find::Orb => json!({"kind":"orb"}),
+            Find::Orb {} => json!({"kind":"orb"}),
         };
         result["refusal"] = json!(signal.refusal);
     }
@@ -131,28 +166,25 @@ fn project(input: &Radar) -> Option<Value> {
             return None;
         }
         let rarity = RarityV3::from_code(&signal.rarity)?;
-        let (x, y) = offset(input.at, signal.at)?;
-        if x.abs().max(y.abs()) > 30_000_000 {
+        let distance = distance_meters(input.at, signal.at);
+        if distance > 30 {
             continue;
         }
-        let squared = x * x + y * y;
-        if squared > 30_000_000_i64.pow(2) {
-            continue;
-        }
+        let (x, y) = local_offset_cm(input.at, signal.at);
         let direction = sector(x, y);
         if input.selected.as_ref() == Some(&signal.id) {
-            selected = view(signal, rarity, squared);
+            selected = view(signal, rarity, distance);
             selected["direction"] = json!(direction);
         }
-        let key = (squared, &signal.id);
+        let key = (x * x + y * y, &signal.id);
         let entry = nearest.entry(direction).or_insert((key, signal, rarity));
         if key < entry.0 {
             *entry = (key, signal, rarity);
         }
     }
     let mut sectors = json!({});
-    for (direction, ((distance, _), signal, rarity)) in nearest {
-        sectors[direction] = view(signal, rarity, distance);
+    for (direction, (_, signal, rarity)) in nearest {
+        sectors[direction] = view(signal, rarity, distance_meters(input.at, signal.at));
     }
     let observer = match input.observer {
         Observer::ManualBond => "manual_bond",
@@ -169,11 +201,13 @@ pub fn exploration_v1(request: &str) -> String {
     #[serde(rename_all = "snake_case")]
     enum Request {
         Radar(Radar),
+        CellRadar(CellRadar),
         Pacing(pacing::Input),
     }
 
     let result = match serde_json::from_str(request) {
         Ok(Request::Radar(input)) => project(&input),
+        Ok(Request::CellRadar(input)) => project_cells(&input),
         Ok(Request::Pacing(input)) => pacing::step(input),
         Err(_) => None,
     };

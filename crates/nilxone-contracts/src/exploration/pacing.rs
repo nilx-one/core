@@ -69,10 +69,10 @@ pub(super) struct Input {
 
 pub(super) fn step(input: Input) -> Option<Value> {
     let mut state = input.state;
-    let elapsed = input.now_ms.checked_sub(state.at_ms)?;
     if state.revision != input.expected_revision {
         return Some(json!({"error":"stale"}));
     }
+    let elapsed = input.now_ms.checked_sub(state.at_ms)?;
     if state.credit_ms > FULL || input.now_ms > (1_u64 << 53) - 1 {
         return None;
     }
@@ -113,7 +113,7 @@ pub(super) fn step(input: Input) -> Option<Value> {
         Action::Cancel => {
             state.job.take()?;
         }
-        Action::Rest if state.job.is_none() => {
+        Action::Rest if state.job.as_ref().is_none_or(|job| job.paused) => {
             let earned = u32::try_from(elapsed.min(u64::from(FULL))).ok()?;
             state.credit_ms = (state.credit_ms + earned).min(FULL);
         }
