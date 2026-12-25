@@ -385,6 +385,17 @@ mod tests {
     }
 
     #[test]
+    fn exploration_projection_matches_core() {
+        let request = concat!(
+            r#"{"radar":{"observer":"manual_bond","signals":[],"#,
+            r#""at":{"latitude_e7":"0","longitude_e7":"0"}}}"#
+        );
+        let result = super::exploration_v1(request);
+        assert!(result.contains("sectors"));
+        assert_eq!(result, nilxone_contracts::exploration_v1(request));
+    }
+
+    #[test]
     fn wasm_surface_exposes_the_avaia_proximity_policy() {
         for (distance, artifacts, blocked) in [
             (0, 0, false),

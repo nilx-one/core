@@ -48,9 +48,9 @@ fn inspect_is_distinct_from_claim_and_range_is_bounded() {
     assert_eq!(result["sectors"]["e"]["inspect"]["amount"], 30);
     input["radar"]["signals"][1]["at"] = at(1349, 0);
     assert_eq!(run(&input)["sectors"]["e"]["inspect"], Value::Null);
-    input["radar"]["signals"] = json!([signal("a",2698,0)]);
+    input["radar"]["signals"] = json!([signal("a", 2698, 0)]);
     assert_eq!(run(&input)["sectors"], json!({}));
-    input["radar"]["signals"] = json!([signal("a",0,0),signal("a",1,1)]);
+    input["radar"]["signals"] = json!([signal("a", 0, 0), signal("a", 1, 1)]);
     assert_eq!(run(&input)["error"], "invalid");
     assert_eq!(RarityV3::ALL.map(seeds), [10, 30, 50, 100, 150]);
 }
@@ -95,4 +95,22 @@ fn pause_restart_and_stale_requests_cannot_complete_work_twice() {
         "state":done["state"],"now_ms":959_900,"expected_revision":4,"action":"work"
     }}));
     assert_eq!(retry["error"], "stale");
+}
+
+#[test]
+fn all_directions_and_wrapped_longitude() {
+    assert_eq!(sector(0, 0), "here");
+    assert_eq!(sector(0, 1), "n");
+    assert_eq!(sector(1, 1), "ne");
+    assert_eq!(sector(1, 0), "e");
+    assert_eq!(sector(1, -1), "se");
+    assert_eq!(sector(0, -1), "s");
+    assert_eq!(sector(-1, -1), "sw");
+    assert_eq!(sector(-1, 0), "w");
+    assert_eq!(sector(-1, 1), "nw");
+    let input = json!({"radar":{
+        "observer":"manual_bond","at":at(1_799_999_999,0),
+        "signals":[signal("a",-1_799_999_999,0)]
+    }});
+    assert_eq!(run(&input)["sectors"]["e"]["id"], "a");
 }

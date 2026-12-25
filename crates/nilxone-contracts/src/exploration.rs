@@ -66,20 +66,20 @@ fn seeds(rarity: RarityV3) -> u16 {
     }
 }
 
-// Local tangent plane in millimetres. Wrap longitude at the antimeridian.
+// Local tangent plane in micrometres. Wrap longitude at the antimeridian.
 // Even a half-world delta fits exactly in f64 before scaling.
-fn offset(origin: GeoCoordinate, target: GeoCoordinate) -> (i64, i64) {
+fn offset(origin: GeoCoordinate, target: GeoCoordinate) -> Option<(i64, i64)> {
     let dx = i64::from(target.longitude_e7()) - i64::from(origin.longitude_e7());
     let dx = (dx + 1_800_000_000).rem_euclid(3_600_000_000) - 1_800_000_000;
     let dy = target.latitude_e7() - origin.latitude_e7();
     let mid = f64::from(target.latitude_e7() + origin.latitude_e7()) / 20_000_000.0;
     let scale = libm::cos(mid.to_radians());
-    let east = i32::try_from(dx).unwrap_or_default();
+    let east = i32::try_from(dx).ok()?;
     #[allow(clippy::cast_possible_truncation)]
-    let x = libm::round(f64::from(east) * 11.1195 * scale) as i64;
+    let x = libm::round(f64::from(east) * 11_119.5 * scale) as i64;
     #[allow(clippy::cast_possible_truncation)]
-    let y = libm::round(f64::from(dy) * 11.1195) as i64;
-    (x, y)
+    let y = libm::round(f64::from(dy) * 11_119.5) as i64;
+    Some((x, y))
 }
 
 fn sector(x: i64, y: i64) -> &'static str {
@@ -104,7 +104,7 @@ fn sector(x: i64, y: i64) -> &'static str {
 
 fn view(signal: &Signal, rarity: RarityV3, squared: i64) -> Value {
     let mut result = json!({"id": signal.id, "rarity": rarity.code()});
-    if squared <= 15_000_i64.pow(2) {
+    if squared <= 15_000_000_i64.pow(2) {
         result["inspect"] = match &signal.find {
             Find::Seeds { source } => {
                 let source = match source {
@@ -131,12 +131,12 @@ fn project(input: &Radar) -> Option<Value> {
             return None;
         }
         let rarity = RarityV3::from_code(&signal.rarity)?;
-        let (x, y) = offset(input.at, signal.at);
-        if x.abs().max(y.abs()) > 30_000 {
+        let (x, y) = offset(input.at, signal.at)?;
+        if x.abs().max(y.abs()) > 30_000_000 {
             continue;
         }
         let squared = x * x + y * y;
-        if squared > 30_000_i64.pow(2) {
+        if squared > 30_000_000_i64.pow(2) {
             continue;
         }
         let direction = sector(x, y);
