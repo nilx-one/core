@@ -25,10 +25,13 @@ validators. Within 30 m the nearest signal in each compass sector wins;
 distance at centimetre precision breaks ties before lexicographic ID. The
 separate selected projection follows the original ID even if another
 candidate wins that sector. Null means the selection is currently absent
-from the projection. Coincident targets are here. Within 15 m the view
-also contains inspect and refusal. Strict trail pickup reach and inclusive
-cell-orb reach remain distinct; inspect does not authorize pickup. Seed
-amounts 10/30/50/100/150 are proposed previews, never wallet grants.
+from the projection. The central square, at most 5 m east or west and 5 m
+north or south of the observer (about 10 by 10 m), is here: it has no
+compass direction and shows only its nearest signal, under the same tie
+rules. Within 15 m the view also contains inspect and refusal. Strict
+trail pickup reach and inclusive cell-orb reach remain distinct; inspect
+does not authorize pickup. Seed amounts 10/30/50/100/150 are proposed
+previews, never wallet grants.
 
 ## Cell radar
 
@@ -37,17 +40,24 @@ amounts 10/30/50/100/150 are proposed previews, never wallet grants.
 ```
 
 Use Avaia's accepted SPECTATE position and authorized adjacent cell IDs
-with their actual approach anchors from the cell system. The same sector
-and nearest rules apply. Each result contains id, distance_m and
-at_reveal_distance (strictly below 5 whole metres). The selected result
-also contains direction. The button itself can show the cell symbol and
-distance, with no arrow: its location conveys its direction. Keep the
-rendered cell ID associated with the button; do not resolve a stale press
-against a later sector projection. Request authorized movement to the
-selected cell using the existing route operation. Only accepted movement
-changes the projection. Before starting a reveal on arrival, the host
-revalidates distance, cell eligibility, ownership, active capability and
-energy. The readiness flag is only geometry, not authorization to reveal.
+with their actual approach anchors from the cell system. The same 30 m
+range, compass sectors and nearest rules apply. Each result contains id,
+distance_m and at_reveal_distance (strictly below 5 whole metres). The
+selected result also contains direction.
+
+The central square of the find radar does not apply to cells. A cell keeps
+its compass direction until at_reveal_distance is true, and is here only
+while it is true. When several cells are here, only the nearest is shown;
+selected still follows the original ID.
+
+The button itself can show the cell symbol and distance, with no arrow:
+its location conveys its direction. Keep the rendered cell ID associated
+with the button; do not resolve a stale press against a later sector
+projection. Request authorized movement to the selected cell using the
+existing route operation. Only accepted movement changes the projection.
+Before starting a reveal on arrival, the host revalidates distance, cell
+eligibility, ownership, active capability and energy. The readiness flag
+is only geometry, not authorization to reveal.
 
 ## Pacing
 

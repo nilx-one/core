@@ -120,8 +120,8 @@ fn all_directions_and_wrapped_longitude() {
     assert_eq!(sector(-1, 0), "w");
     assert_eq!(sector(-1, 1), "nw");
     let input = json!({"radar":{
-        "observer":"manual_bond","at":at(1_799_999_999,0),
-        "signals":[signal("a",-1_799_999_999,0)]
+        "observer":"manual_bond","at":at(1_799_999_500,0),
+        "signals":[signal("a",-1_799_999_500,0)]
     }});
     assert_eq!(run(&input)["sectors"]["e"]["id"], "a");
 }
@@ -176,6 +176,7 @@ fn cell_radar_updates_sectors_and_retains_selected_cell() {
     assert_eq!(result["sectors"]["n"]["id"], "b");
     assert_eq!(result["sectors"]["ne"]["id"], "c");
     assert_eq!(result["selected"]["distance_m"], 20);
+    assert_eq!(result["selected"]["direction"], "ne");
     assert_eq!(result["selected"]["at_reveal_distance"], false);
     input["cell_radar"]["at"] = at(1000, 1000);
     let result = run(&input);
@@ -183,7 +184,88 @@ fn cell_radar_updates_sectors_and_retains_selected_cell() {
     assert_eq!(result["selected"]["id"], "c");
     assert_eq!(result["selected"]["distance_m"], 4);
     assert_eq!(result["selected"]["at_reveal_distance"], true);
+    assert_eq!(result["selected"]["direction"], "here");
     input["cell_radar"]["at"] = at(1300, 850);
     assert_eq!(run(&input)["selected"]["distance_m"], 5);
     assert_eq!(run(&input)["selected"]["at_reveal_distance"], false);
+    assert_eq!(run(&input)["selected"]["direction"], "n");
+}
+
+#[test]
+fn central_square_shows_only_the_nearest_find() {
+    // About 2 m north, 3 m west and 4 m east: one square, one answer.
+    let mut input = json!({"radar":{
+        "observer":"manual_bond","at":at(0,0),
+        "signals":[signal("c",360,0),signal("b",-270,0),signal("a",0,180)]
+    }});
+    let result = run(&input);
+    assert_eq!(result["sectors"].as_object().unwrap().len(), 1);
+    assert_eq!(result["sectors"]["here"]["id"], "a");
+    input["radar"]["signals"] = json!([signal("b", 0, 180), signal("a", 180, 0)]);
+    assert_eq!(run(&input)["sectors"]["here"]["id"], "a");
+    // The next find out keeps its own sector.
+    input["radar"]["signals"] = json!([signal("a", 0, 180), signal("b", 0, 460)]);
+    let result = run(&input);
+    assert_eq!(result["sectors"]["here"]["id"], "a");
+    assert_eq!(result["sectors"]["n"]["id"], "b");
+}
+
+#[test]
+fn central_square_edge_is_inclusive_at_five_metres() {
+    // At 60 degrees north one E7 step east is about half a centimetre.
+    let latitude = 600_000_000;
+    let origin = GeoCoordinate::new(0, latitude).unwrap();
+    for (x, east_cm, direction) in [
+        (900, 500, "here"),
+        (901, 501, "e"),
+        (-900, -500, "here"),
+        (-901, -501, "w"),
+    ] {
+        let target = GeoCoordinate::new(x, latitude).unwrap();
+        assert_eq!(local_offset_cm(origin, target), (east_cm, 0));
+        let result = run(&json!({"radar":{
+            "observer":"manual_bond","at":at(0,latitude),"selected":"a",
+            "signals":[signal("a",x,latitude)]
+        }}));
+        assert_eq!(result["sectors"][direction]["id"], "a");
+        assert_eq!(result["selected"]["direction"], direction);
+    }
+    // It is a square: the corner is about 7 m away and still here.
+    for (x, y, direction) in [(450, 450, "here"), (451, 451, "ne")] {
+        let result = run(&json!({"radar":{
+            "observer":"manual_bond","at":at(0,0),"signals":[signal("a",x,y)]
+        }}));
+        assert_eq!(result["sectors"][direction]["id"], "a");
+    }
+}
+
+#[test]
+fn a_cell_keeps_its_compass_direction_until_it_can_be_revealed() {
+    let project = |cells: &[(&str, i32, i32)]| {
+        let cells: Vec<_> = cells
+            .iter()
+            .map(|&(id, x, y)| json!({"id":id,"at":at(x,y)}))
+            .collect();
+        run(&json!({"cell_radar":{"at":at(0,0),"selected":"c","cells":cells}}))
+    };
+    for x in (-600..=600).step_by(50) {
+        for y in (-600..=600).step_by(50) {
+            let selected = &project(&[("c", x, y)])["selected"];
+            assert_eq!(
+                selected["direction"] == "here",
+                selected["at_reveal_distance"] == true,
+                "{x} {y}"
+            );
+        }
+    }
+    // Inside the find square, but not revealable yet: both cells stay visible.
+    let result = project(&[("b", -440, 440), ("c", 440, 440)]);
+    assert_eq!(result["sectors"]["nw"]["id"], "b");
+    assert_eq!(result["sectors"]["ne"]["id"], "c");
+    // Both revealable: the nearest is here, the selection is not lost.
+    let result = project(&[("b", -100, 0), ("c", 300, 0)]);
+    assert_eq!(result["sectors"].as_object().unwrap().len(), 1);
+    assert_eq!(result["sectors"]["here"]["id"], "b");
+    assert_eq!(result["selected"]["id"], "c");
+    assert_eq!(result["selected"]["direction"], "here");
 }

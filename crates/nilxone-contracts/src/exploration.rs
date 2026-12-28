@@ -72,8 +72,16 @@ struct CellRadar {
     selected: Option<String>,
 }
 
+/// A cell can be revealed strictly below this many whole metres.
+const CELL_REVEAL_METERS: u32 = 5;
+/// Half side of the central find square, about 10 by 10 m around the observer.
+const HERE_HALF_SIDE_CM: i128 = 500;
+
 fn cell_view(cell: &Cell, distance: u32) -> Value {
-    json!({"id":cell.id,"distance_m":distance,"at_reveal_distance":distance < 5})
+    json!({
+        "id":cell.id,"distance_m":distance,
+        "at_reveal_distance":distance < CELL_REVEAL_METERS
+    })
 }
 
 fn project_cells(input: &CellRadar) -> Option<Value> {
@@ -89,7 +97,12 @@ fn project_cells(input: &CellRadar) -> Option<Value> {
             continue;
         }
         let (x, y) = local_offset_cm(input.at, cell.at);
-        let direction = sector(x, y);
+        // The approach needs a compass direction until the cell can be revealed.
+        let direction = if distance < CELL_REVEAL_METERS {
+            "here"
+        } else {
+            sector(x, y)
+        };
         if input.selected.as_ref() == Some(&cell.id) {
             selected = cell_view(cell, distance);
             selected["direction"] = json!(direction);
@@ -171,7 +184,11 @@ fn project(input: &Radar) -> Option<Value> {
             continue;
         }
         let (x, y) = local_offset_cm(input.at, signal.at);
-        let direction = sector(x, y);
+        let direction = if x.abs().max(y.abs()) <= HERE_HALF_SIDE_CM {
+            "here"
+        } else {
+            sector(x, y)
+        };
         if input.selected.as_ref() == Some(&signal.id) {
             selected = view(signal, rarity, distance);
             selected["direction"] = json!(direction);
