@@ -92,10 +92,9 @@ fn project_cells(input: &CellRadar) -> Option<Value> {
         if cell.id.trim().is_empty() || !ids.insert(&cell.id) {
             return None;
         }
+        // No detection range: the host names the eligible neighbours, and the
+        // way to one is usually far longer than the reach of the find radar.
         let distance = distance_meters(input.at, cell.at);
-        if distance > 30 {
-            continue;
-        }
         let (x, y) = local_offset_cm(input.at, cell.at);
         // The approach needs a compass direction until the cell can be revealed.
         let direction = if distance < CELL_REVEAL_METERS {

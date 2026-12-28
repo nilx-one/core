@@ -40,10 +40,12 @@ previews, never wallet grants.
 ```
 
 Use Avaia's accepted SPECTATE position and authorized adjacent cell IDs
-with their actual approach anchors from the cell system. The same 30 m
-range, compass sectors and nearest rules apply. Each result contains id,
-distance_m and at_reveal_distance (strictly below 5 whole metres). The
-selected result also contains direction.
+with their actual approach anchors from the cell system. The same compass
+sectors and nearest rules apply. The 30 m range does not: the host already
+names the only cells that count, and a neighbour's anchor is typically
+some 200 m away. Each result contains id, distance_m and
+at_reveal_distance (strictly below 5 whole metres). The selected result
+also contains direction.
 
 The central square of the find radar does not apply to cells. A cell keeps
 its compass direction until at_reveal_distance is true, and is here only
