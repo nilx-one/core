@@ -192,6 +192,34 @@ fn cell_radar_updates_sectors_and_retains_selected_cell() {
 }
 
 #[test]
+fn a_cell_radar_reaches_the_neighbours_of_a_real_cell() {
+    // The middle of the resolution 9 cell 891e6384a2fffff in Kyiv, and a point
+    // just inside it at each edge it shares with a neighbour.
+    let neighbours = [
+        ("891e6384a23ffff", 305_212_316, 504_505_964, "nw", 160),
+        ("891e6384a27ffff", 305_235_820, 504_503_909, "ne", 156),
+        ("891e6384b5bffff", 305_245_616, 504_490_854, "e", 168),
+        ("891e63ba497ffff", 305_231_782, 504_479_835, "se", 160),
+        ("891e63ba493ffff", 305_208_279, 504_481_890, "sw", 156),
+        ("891e6384a2bffff", 305_198_482, 504_494_945, "w", 168),
+    ];
+    let cells: Vec<_> = neighbours
+        .iter()
+        .map(|&(id, x, y, ..)| json!({"id":id,"at":at(x,y)}))
+        .collect();
+    for (id, .., direction, distance) in neighbours {
+        let result = run(&json!({"cell_radar":{
+            "at":at(305_222_049,504_492_900),"selected":id,"cells":cells
+        }}));
+        assert_eq!(result["sectors"].as_object().unwrap().len(), 6);
+        let expected = json!({"id":id,"distance_m":distance,"at_reveal_distance":false});
+        assert_eq!(result["sectors"][direction], expected);
+        assert_eq!(result["selected"]["id"], id);
+        assert_eq!(result["selected"]["direction"], direction);
+    }
+}
+
+#[test]
 fn central_square_shows_only_the_nearest_find() {
     // About 2 m north, 3 m west and 4 m east: one square, one answer.
     let mut input = json!({"radar":{
